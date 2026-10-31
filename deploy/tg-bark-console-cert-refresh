@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+STATE_DIR=/var/lib/tg-bark-console-cert
+install -d -m 700 "$STATE_DIR"
+CERT_HASH=$(sha256sum /etc/bark/tls/fullchain.pem | cut -d ' ' -f 1)
+if [ ! -f "$STATE_DIR/hash" ] || [ "$CERT_HASH" != "$(cat "$STATE_DIR/hash")" ]; then
+    nginx -t
+    systemctl reload nginx.service
+    printf '%s\n' "$CERT_HASH" > "$STATE_DIR/hash.new"
+    chmod 600 "$STATE_DIR/hash.new"
+    mv "$STATE_DIR/hash.new" "$STATE_DIR/hash"
+fi

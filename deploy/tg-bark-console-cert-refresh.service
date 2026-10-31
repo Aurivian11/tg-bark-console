@@ -1,0 +1,8 @@
+[Unit]
+Description=Reload console HTTPS after Bark certificate renewal
+After=nginx.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tg-bark-console-cert-refresh
+UMask=0077
+TimeoutStartSec=30

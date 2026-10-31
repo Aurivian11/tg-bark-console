@@ -1,0 +1,33 @@
+[Unit]
+Description=Telegram to Bark configuration console
+After=network-online.target tg-bark-console-agent.service
+Wants=network-online.target tg-bark-console-agent.service
+[Service]
+Type=simple
+User=tg-console
+Group=tg-console
+WorkingDirectory=/opt/tg-bark-console
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/tg-bark-console/console.env
+LoadCredential=admin.json:/etc/tg-bark-console/admin.json
+ExecStart=/opt/tg-bark-console/venv/bin/uvicorn app:app --host 127.0.0.1 --port 9088 --no-access-log --log-level warning --no-proxy-headers
+Restart=on-failure
+RestartSec=5
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitCORE=0
+MemoryMax=384M
+TasksMax=96
+TimeoutStopSec=30
+[Install]
+WantedBy=multi-user.target

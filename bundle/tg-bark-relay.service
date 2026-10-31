@@ -1,0 +1,38 @@
+[Unit]
+Description=Telegram to Bark relay
+Wants=network-online.target
+After=network-online.target bark-server.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=tg-bark
+Group=tg-bark
+WorkingDirectory=/opt/tg-bark-relay
+EnvironmentFile=/etc/tg-bark-relay/relay.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/tg-bark-relay/venv/bin/python -B /opt/tg-bark-relay/daemon.py
+RuntimeDirectory=tg-bark-relay
+RuntimeDirectoryMode=0750
+StateDirectory=tg-bark-relay
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+MemoryMax=256M
+TasksMax=64
+WatchdogSec=120
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+TimeoutStartSec=120
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tg-bark-relay /run/tg-bark-relay
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

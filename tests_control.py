@@ -1,0 +1,162 @@
+"""Offline control tests. All data and mocked service changes remain in a tempdir."""
+import asyncio, importlib.util, io, json, os, shutil, sqlite3, sys, tempfile, time, unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).parent))
+import control as c
+import login_bridge as lb
+spec=importlib.util.spec_from_file_location('test_relay_module',Path(__file__).parent/'bundle/relay.py')
+r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
+
+class ControlTests(unittest.TestCase):
+ def setUp(self):
+  self.temp=tempfile.TemporaryDirectory(prefix='console-control-tests-')
+  root=Path(self.temp.name);self.root=root
+  self.patches=[]
+  for key,value in {'ENV':root/'etc/relay.env','STATE':root/'state','HEALTH':root/'health.json','AGENT_STATE':root/'agent','LOCK':root/'run/control.lock'}.items():
+   p=patch.object(c,key,value);p.start();self.patches.append(p)
+  self.env={'TG_API_ID':'123456','TG_API_HASH':'0'*32,'BARK_URL':'https://8.8.8.8','BARK_KEY':'testkey123','TG_GROUP_ALL_MESSAGES':'{"-9":100}','BARK_SOUND':'tri_tone'}
+  c.atomic_bytes(c.ENV,c.env_bytes(self.env))
+  self.fake={'active':'inactive','substate':'dead','enabled':False,'pid':0,'restarts':0}
+  for p in (patch.object(c,'service_info',lambda:dict(self.fake)),patch.object(c,'run_systemctl',return_value=SimpleNamespace(returncode=0,stdout='')),patch.object(c,'wait_healthy'),patch.object(c,'status',return_value={'ok':True,'marker':'safe'})):
+   p.start();self.patches.append(p)
+ def tearDown(self):
+  for p in reversed(self.patches):p.stop()
+  self.temp.cleanup()
+ def ticket(self,expired=False):
+  name='a'*32;directory=c.AGENT_STATE/'pending'/name;c.private_dir(directory)
+  with sqlite3.connect(directory/'telegram.session') as db:
+   db.execute('create table sessions (auth_key blob)');db.execute('insert into sessions values(?)',(b'new-auth-key',))
+  c.atomic_bytes(directory/'credentials.json',json.dumps({'authorized':True,'created':time.time()-(1900 if expired else 0),'api_id':999999,'api_hash':'1'*32}).encode())
+  return name,directory
+ def test_env_roundtrip_and_secrets_hidden(self):
+  self.assertEqual(c.read_env(),self.env)
+  view=c.settings_view(c.read_env());self.assertNotIn('api_hash',view);self.assertNotIn('bark_key',view)
+  self.assertTrue(view['api_hash_configured']);self.assertEqual(view['all_message_group_ids'],[-9])
+  self.assertEqual(c.ENV.stat().st_mode&0o777,0o600)
+ def test_public_urls(self):
+  for u in ('http://8.8.8.8','https://127.0.0.1','https://169.254.169.254','https://10.0.0.1','https://[::1]','https://user:pass@8.8.8.8','https://8.8.8.8/key','https://8.8.8.8/?x=1'):
+   with self.assertRaises(c.ControlError):c.public_url(u)
+  self.assertEqual(c.public_url('https://8.8.8.8/'),'https://8.8.8.8')
+ def test_validation_and_api_guard(self):
+  for data in ({'api_id':1},{'api_hash':'2'*32},{'bark_key':'bad\nkey'},{'sound':'x;cmd'},{'private_enabled':'yes'},{'all_message_group_ids':[True]},{'all_message_group_ids':[1]},{'quiet_windows':[['25:00','01:00']]},{'quiet_windows':[['00:00','00:00']]},{'command':'reboot'}):
+   with self.assertRaises(c.ControlError):c.validate_settings(data,self.env)
+ def test_groups_preserve_cutoff_and_new_start(self):
+  now=time.time();env=c.validate_settings({'all_message_group_ids':[-9,-10]},self.env);g=c.group_rules(env)
+  self.assertEqual(g[-9],100);self.assertTrue(now-1<=g[-10]<=time.time())
+  self.assertEqual(env['MONITOR_NOTIFY'],'0')
+ def test_quiet_defaults_and_cross_midnight(self):
+  for hhmm,want in [('00:00',True),('00:09',True),('00:10',False),('08:09',True),('08:10',False)]:
+   self.assertEqual(c.quiet_now({},datetime.fromisoformat('2026-10-31T'+hhmm+':00+08:00')),want)
+  env=c.validate_settings({'quiet_windows':[['23:30','01:00']]},self.env)
+  for hhmm,want in [('23:29',False),('23:30',True),('00:59',True),('01:00',False)]:
+   self.assertEqual(c.quiet_now(env,datetime.fromisoformat('2026-10-31T'+hhmm+':00+08:00')),want)
+  self.assertFalse(c.quiet_now({'TG_QUIET_WINDOWS':'[]'}))
+ def test_save_inactive_does_not_start(self):
+  c.save({'sound':'bell'});self.assertEqual(c.read_env()['BARK_SOUND'],'bell');c.run_systemctl.assert_not_called()
+ def test_save_failure_restores_exact_env(self):
+  self.fake['active']='active';old=c.ENV.read_bytes();c.wait_healthy.side_effect=c.ControlError('health_failed','test')
+  with self.assertRaises(c.ControlError):c.save({'sound':'bell'})
+  self.assertEqual(c.ENV.read_bytes(),old);self.assertEqual(c.run_systemctl.call_count,2)
+ def test_ticket_guards(self):
+  for value in ('../state','A'*32,None,'x'):
+   with self.assertRaises(c.ControlError):c.valid_ticket(value)
+  name,_=self.ticket(expired=True)
+  with self.assertRaises(c.ControlError):c.valid_ticket(name)
+ def test_activate_rollback_preserves_old_state(self):
+  c.private_dir(c.STATE);(c.STATE/'sentinel').write_bytes(b'original')
+  old=c.ENV.read_bytes();name,_=self.ticket();self.fake['active']='active'
+  c.wait_healthy.side_effect=c.ControlError('health_failed','test')
+  with patch.object(c.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=os.getuid(),pw_gid=os.getgid())):
+   with self.assertRaises(c.ControlError):c.activate({'ticket':name,'settings':{}})
+  self.assertEqual((c.STATE/'sentinel').read_bytes(),b'original');self.assertEqual(c.ENV.read_bytes(),old)
+ def test_activate_consumes_ticket_and_new_state(self):
+  c.private_dir(c.STATE);(c.STATE/'sentinel').write_bytes(b'original');name,directory=self.ticket()
+  with patch.object(c.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=os.getuid(),pw_gid=os.getgid())):c.activate({'ticket':name,'settings':{}})
+  self.assertFalse(directory.exists());self.assertFalse((c.STATE/'sentinel').exists());self.assertEqual(c.read_env()['TG_API_ID'],'999999')
+  with sqlite3.connect(c.STATE/'outbox.sqlite3') as db:
+   rows=dict(db.execute('select key,value from settings'));self.assertLess(abs(time.time()-json.loads(rows['relay_enabled_at'])),2)
+  self.assertEqual((c.STATE/'telegram.session').stat().st_mode&0o777,0o600)
+ def test_chats_read_only(self):
+  c.private_dir(c.STATE)
+  with sqlite3.connect(c.STATE/'telegram.session') as db:
+   db.execute('create table entities(id integer,name text)');db.executemany('insert into entities values(?,?)',[(-9,'group'),(1,'person')])
+  self.assertEqual(c.chats()['chats'],[{'id':-9,'name':'group'}])
+ def test_exact_allowed_actions_and_lock(self):
+  with self.assertRaises(c.ControlError):c.dispatch({'action':'shell','payload':'id'})
+  with c.control_lock():
+   with self.assertRaises(c.ControlError):
+    with c.control_lock():pass
+class RelayConfigTests(unittest.TestCase):
+ def test_quiet_boundaries(self):
+  with patch.object(r,'QUIET_WINDOWS',[[0,10],[480,490]]):
+   for t,want in [('00:00',True),('00:09',True),('00:10',False),('08:09',True),('08:10',False)]:
+    self.assertEqual(r.quiet(datetime.fromisoformat('2026-10-31T'+t+':00+08:00')),want)
+  with patch.object(r,'QUIET_WINDOWS',[[1410,60]]):
+   self.assertTrue(r.quiet(datetime.fromisoformat('2026-10-31T23:31:00+08:00')))
+   self.assertTrue(r.quiet(datetime.fromisoformat('2026-11-01T00:30:00+08:00')))
+   self.assertFalse(r.quiet(datetime.fromisoformat('2026-11-01T01:00:00+08:00')))
+  with patch.object(r,'QUIET_WINDOWS',[]):self.assertEqual(r.seconds_until_quiet(),float('inf'))
+ def test_future_quiet_deadline(self):
+  class Clock(datetime):
+   @classmethod
+   def now(cls,tz=None):return cls(2026,10,31,7,59,50,tzinfo=c.TZ).astimezone(tz)
+  with patch.object(r,'datetime',Clock),patch.object(r,'QUIET_WINDOWS',[[480,490]]):self.assertEqual(r.seconds_until_quiet(),10)
+ def test_private_filter_both_stages(self):
+  async def check():
+   box=r.Box(':memory:');relay=r.Relay(None,box,{'private':False,'ignore_users':set()});relay.started_at=0;relay.own_id=1
+   user=r.types.User(id=99,first_name='test')
+   message=SimpleNamespace(id=1,date=datetime.now(c.TZ),chat_id=99,peer_id=r.types.PeerUser(99),chat=user,out=False,action=None,is_private=True,is_group=False)
+   with patch.object(r,'quiet',return_value=False):
+    await relay.accept(message);self.assertEqual(box.db.execute('select count(*) from outbox').fetchone()[0],0)
+    with self.assertRaisesRegex(r.Suppress,'private_disabled'):await relay.build(message)
+   box.close()
+  asyncio.run(check())
+
+class LoginTests(unittest.TestCase):
+ def run_bridge(self,lines,need_password=False):
+  temp=tempfile.TemporaryDirectory(prefix='console-login-tests-');root=Path(temp.name);events=[];clients=[]
+  class FakeClient:
+   def __init__(self,path,*args,**kwargs):
+    clients.append(self);self.disconnected=False
+    with sqlite3.connect(path+'.session') as db:
+     db.execute('create table sessions(auth_key blob)');db.execute('insert into sessions values(?)',(b'fake',))
+   async def connect(self):pass
+   async def disconnect(self):self.disconnected=True
+   async def send_code_request(self,phone):return SimpleNamespace(phone_code_hash='dummy')
+   async def sign_in(self,**kwargs):
+    if 'code' in kwargs and need_password:raise lb.errors.SessionPasswordNeededError(request=None)
+    if kwargs.get('password')=='wrong':raise lb.errors.PasswordHashInvalidError(request=None)
+   async def __call__(self,request):return SimpleNamespace()
+   async def get_dialogs(self,**kwargs):return []
+  def emit(event,**fields):
+   if event=='authorized':self.assertTrue(clients[-1].disconnected)
+   events.append(dict(event=event,**fields))
+  read_fd,write_fd=os.pipe()
+  with os.fdopen(write_fd,'wb') as writer:writer.write(b''.join(json.dumps(line).encode()+b'\n' for line in lines))
+  stream=os.fdopen(read_fd,'r')
+  try:
+   with patch.object(c,'ENV',root/'missing.env'),patch.object(c,'AGENT_STATE',root/'agent'),patch.object(c,'LOCK',root/'run/control.lock'),patch.object(lb,'TelegramClient',FakeClient),patch.object(lb,'emit',emit),patch.object(lb.sys,'stdin',stream),patch.object(lb.sys,'argv',['login_bridge.py']):
+    asyncio.run(lb.main())
+   return temp,root,events,clients
+  finally:
+   try:stream.close()
+   except OSError:pass
+ def test_code_and_2fa_no_secret_output(self):
+  request={'api_id':123456,'api_hash':'2'*32,'phone':'+12345678901'}
+  temp,root,events,clients=self.run_bridge([request,{'code':'12345'},{'password':'wrong'},{'password':'correct'}],True)
+  try:
+   self.assertEqual([x['event'] for x in events],['code_required','password_required','error','authorized'])
+   self.assertTrue(events[2]['retryable']);ticket=events[-1]['ticket'];stage=root/'agent/pending'/ticket
+   self.assertTrue(stage.is_dir());self.assertEqual((stage/'credentials.json').stat().st_mode&0o777,0o600)
+   creds=json.loads((stage/'credentials.json').read_text());self.assertTrue(creds['authorized']);self.assertNotIn('password',creds);self.assertNotIn('code',creds)
+   rendered=json.dumps(events);self.assertNotIn('correct',rendered);self.assertNotIn('12345',rendered);self.assertNotIn('2'*32,rendered)
+  finally:temp.cleanup()
+ def test_eof_discards_unfinished_session(self):
+  temp,root,events,clients=self.run_bridge([{'api_id':123456,'api_hash':'2'*32,'phone':'+12345678901'}])
+  try:
+   self.assertTrue(clients[0].disconnected);self.assertEqual(list((root/'agent/pending').iterdir()),[])
+  finally:temp.cleanup()
+if __name__=='__main__':unittest.main(verbosity=2)

@@ -1,0 +1,184 @@
+"""Bounded SSH transport; no credential persistence or local SSH cache."""
+import base64, hashlib, ipaddress, json, logging, re, shlex, stat, time
+from pathlib import Path
+import paramiko
+logging.getLogger('paramiko').setLevel(logging.CRITICAL)
+ROOT = Path(__file__).resolve().parent
+MAX_OUTPUT = 512 * 1024
+HELPER = '/usr/local/sbin/tg-bark-control'
+LOGIN_HELPER = '/usr/local/sbin/tg-bark-login'
+class RemoteError(Exception):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+def validate_target(data):
+    if not isinstance(data, dict): raise RemoteError('invalid_target')
+    try:
+        host = str(ipaddress.ip_address(str(data.get('host', '')).strip()))
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global or ip.is_multicast or ip.is_unspecified: raise ValueError()
+        port = data.get('port', 22)
+        if isinstance(port, bool) or not str(port).isdigit(): raise ValueError()
+        port = int(port)
+        if not 1 <= port <= 65535 or data.get('username', 'root') != 'root': raise ValueError()
+        password = data.get('password')
+        if not isinstance(password, str) or not 1 <= len(password) <= 512 or '\x00' in password: raise ValueError()
+    except (ValueError, TypeError): raise RemoteError('invalid_target') from None
+    return host, port, password
+PREFLIGHT = r'''printf 'uid='; id -u
+printf 'machine='; uname -m
+awk -F= '/^(ID|VERSION_ID)=/ {gsub(/"/,"",$2);print $1 "=" $2}' /etc/os-release
+printf 'free_kb='; df -Pk / | awk 'NR==2 {print $4}'
+for spec in 0050 01BB; do
+ if awk -v p="$spec" '$4=="0A" && $2 ~ (":" p "$") {found=1} END {exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then printf 'port_%s=busy\n' "$spec"; else printf 'port_%s=free\n' "$spec"; fi
+done
+if [ -e /opt/tg-bark-relay ] || [ -e /etc/tg-bark-relay ] || [ -e /etc/systemd/system/bark-server.service ] || [ -e /var/lib/bark-server ]; then printf 'existing=1\n'; else printf 'existing=0\n'; fi
+'''
+class SSH:
+    def __init__(self, host, port, password):
+        self.host, self.port = host, port
+        self.client = paramiko.SSHClient()
+        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            self.client.connect(hostname=host, port=port, username='root', password=password, allow_agent=False, look_for_keys=False, timeout=12, banner_timeout=15, auth_timeout=15)
+            transport = self.client.get_transport(); transport.set_keepalive(20)
+            handler = getattr(transport,'auth_handler',None)
+            if handler is not None and hasattr(handler,'password'):handler.password=None
+            key = transport.get_remote_server_key()
+            self.fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+        except paramiko.AuthenticationException:
+            self.close(); raise RemoteError('ssh_auth_failed') from None
+        except Exception:
+            self.close(); raise RemoteError('ssh_connect_failed') from None
+    def close(self): self.client.close()
+    def channel(self, command):
+        try:
+            t = self.client.get_transport()
+            if t is None or not t.is_active(): raise RemoteError('ssh_disconnected')
+            channel = t.open_session(timeout=15); channel.exec_command(command)
+            return channel
+        except RemoteError: raise
+        except Exception: raise RemoteError('ssh_disconnected') from None
+    def capture(self, command, payload=None, timeout=60):
+        ch = self.channel(command); chunks=[]; count=0; deadline=time.monotonic()+timeout
+        try:
+            if payload is not None: ch.sendall((json.dumps(payload,ensure_ascii=False)+'\n').encode())
+            ch.shutdown_write()
+            while True:
+                if time.monotonic()>deadline: raise RemoteError('operation_timeout')
+                if ch.recv_ready():
+                    part=ch.recv(32768); count+=len(part)
+                    if count>MAX_OUTPUT: raise RemoteError('invalid_helper_response')
+                    chunks.append(part)
+                if ch.recv_stderr_ready(): ch.recv_stderr(32768)
+                if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready(): break
+                time.sleep(.02)
+            if ch.recv_exit_status()!=0: raise RemoteError('remote_command_failed')
+            return b''.join(chunks).decode('utf-8','replace')
+        except RemoteError: raise
+        except Exception: raise RemoteError('ssh_disconnected') from None
+        finally: ch.close()
+    def preflight(self):
+        text=self.capture(PREFLIGHT,timeout=25)
+        f=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
+        return [
+            {'name':'root','ok':f.get('uid')=='0','message':'root 权限'},
+            {'name':'os','ok':f.get('ID')=='debian' and f.get('VERSION_ID')=='12','message':'Debian 12'},
+            {'name':'architecture','ok':f.get('machine')=='x86_64','message':'x86_64 架构'},
+            {'name':'ports','ok':f.get('port_0050')==f.get('port_01BB')=='free','message':'80 / 443 端口空闲'},
+            {'name':'existing','ok':f.get('existing')=='0','message':'没有已存在的 Bark / 转发服务'},
+            {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=400*1024,'message':'至少 400 MB 可用磁盘'}]
+    def control(self, action, payload):
+        text=self.capture(HELPER,{'action':action,'payload':payload},timeout=300 if action in ('save','activate','service') else 40)
+        try:
+            data=json.loads(text)
+            if not isinstance(data,dict) or not isinstance(data.get('ok'),bool): raise ValueError()
+            return data
+        except (ValueError,TypeError): raise RemoteError('invalid_helper_response') from None
+    def login(self): return RemoteLogin(self.channel(LOGIN_HELPER))
+    def install(self, job_id, progress):
+        if not re.fullmatch(r'[a-f0-9]{32}',job_id): raise RemoteError('invalid_job')
+        script,bundle=ROOT/'install_remote.py',ROOT/'bundle'
+        if not script.is_file() or not bundle.is_dir(): raise RemoteError('installer_unavailable')
+        base='/root/tg-bark-web-install/'+job_id
+        sftp=self.client.open_sftp()
+        try:
+            def mkdir(path):
+                try:
+                    attrs=sftp.lstat(path)
+                    if not stat.S_ISDIR(attrs.st_mode): raise RemoteError('unsafe_remote_path')
+                except OSError as exc:
+                    if getattr(exc,'errno',None)==2: sftp.mkdir(path,mode=0o700)
+                    else: raise
+                sftp.chmod(path,0o700)
+            mkdir('/root/tg-bark-web-install'); mkdir(base); mkdir(base+'/bundle')
+            sources=[(script,'install_remote.py')]
+            for p in sorted(bundle.rglob('*')):
+                if p.is_symlink(): raise RemoteError('unsafe_bundle')
+                if p.is_file(): sources.append((p,'bundle/'+p.relative_to(bundle).as_posix()))
+            for source,relative in sources:
+                target=base+'/'+relative; directory=base
+                for part in relative.split('/')[:-1]:
+                    directory+='/'+part; mkdir(directory)
+                try:
+                    attrs=sftp.lstat(target)
+                    if not stat.S_ISREG(attrs.st_mode): raise RemoteError('unsafe_remote_path')
+                except OSError as exc:
+                    if getattr(exc,'errno',None)!=2: raise
+                sftp.put(str(source),target); sftp.chmod(target,0o600)
+        except RemoteError: raise
+        except Exception: raise RemoteError('upload_failed') from None
+        finally: sftp.close()
+        self.capture('command -v python3 >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1)',timeout=240)
+        ch=self.channel('/usr/bin/python3 -u '+shlex.quote(base+'/install_remote.py'))
+        buffer=b''; deadline=time.monotonic()+1200
+        try:
+            ch.sendall((json.dumps({'host':self.host,'install_id':job_id})+'\n').encode());ch.shutdown_write()
+            while True:
+                if time.monotonic()>deadline: raise RemoteError('installation_timeout')
+                if ch.recv_ready():
+                    buffer+=ch.recv(16384)
+                    if len(buffer)>MAX_OUTPUT: raise RemoteError('invalid_installer_response')
+                    while b'\n' in buffer:
+                        line,buffer=buffer.split(b'\n',1)
+                        try: event=json.loads(line)
+                        except ValueError: continue
+                        if isinstance(event,dict) and event.get('event')=='progress':
+                            step=str(event.get('step','')); message=str(event.get('message',''))
+                            if re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',step) and len(message)<=500:
+                                progress({'step':step,'message':message})
+                        elif isinstance(event,dict) and event.get('event')=='error': raise RemoteError('installation_failed')
+                if ch.recv_stderr_ready(): ch.recv_stderr(32768)
+                if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready(): break
+                time.sleep(.05)
+            if ch.recv_exit_status()!=0: raise RemoteError('installation_failed')
+        except RemoteError: raise
+        except Exception: raise RemoteError('ssh_disconnected') from None
+        finally: ch.close()
+class RemoteLogin:
+    def __init__(self, channel):
+        self.channel=channel; self.buffer=b''; self.phase='start'
+    def close(self): self.channel.close()
+    def exchange(self,payload):
+        try:
+            self.channel.sendall((json.dumps(payload,ensure_ascii=False)+'\n').encode())
+            deadline=time.monotonic()+75
+            while time.monotonic()<deadline:
+                if b'\n' in self.buffer:
+                    line,self.buffer=self.buffer.split(b'\n',1); data=json.loads(line)
+                    if not isinstance(data,dict): raise RemoteError('invalid_helper_response')
+                    event=data.get('event','')
+                    if event!='error' or not data.get('retryable'): self.phase=event
+                    if event=='authorized' or (event=='error' and not data.get('retryable')): self.close()
+                    return data
+                if self.channel.recv_ready():
+                    self.buffer+=self.channel.recv(8192)
+                    if len(self.buffer)>32768: raise RemoteError('invalid_helper_response')
+                if self.channel.recv_stderr_ready(): self.channel.recv_stderr(8192)
+                if self.channel.exit_status_ready() and not self.channel.recv_ready() and b'\n' not in self.buffer: raise RemoteError('login_interrupted')
+                time.sleep(.02)
+            raise RemoteError('operation_timeout')
+        except RemoteError:
+            self.close(); raise
+        except Exception:
+            self.close(); raise RemoteError('login_interrupted') from None

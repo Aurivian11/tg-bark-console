@@ -1,0 +1,16 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+*.env
+*.session*
+*.sqlite*
+*.db
+*.pem
+*.key
+admin.json
+*.log
+.build/
+dist/
+backups/

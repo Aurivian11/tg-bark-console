@@ -1,0 +1,8 @@
+[Unit]
+Description=Check console TLS certificate changes
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=15s
+[Install]
+WantedBy=timers.target

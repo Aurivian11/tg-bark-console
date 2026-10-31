@@ -1,0 +1,30 @@
+[Unit]
+Description=Fixed privileged operations for Telegram Bark console
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=root
+Group=tg-console
+ExecStart=/usr/bin/python3 -u -B /opt/tg-bark-console/broker.py
+RuntimeDirectory=tg-bark-console-ipc
+RuntimeDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ReadWritePaths=/etc/tg-bark-relay /etc/systemd/system
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=256M
+TasksMax=64
+LimitCORE=0
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=320
+KillMode=mixed
+[Install]
+WantedBy=multi-user.target
