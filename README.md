@@ -1,4 +1,4 @@
-# Telegram → Bark 配置控制台
+# tg-bark-console · Telegram 通知管理控制台
 
 在自己的服务器上管理 Telegram 消息提醒，也可以通过网页为另一台服务器安装 Bark 和转发程序。网页、安装器、登录会话和必要配置均运行或保存在服务器上。
 
