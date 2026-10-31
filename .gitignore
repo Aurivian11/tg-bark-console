@@ -14,3 +14,4 @@ admin.json
 .build/
 dist/
 backups/
+!example.env
