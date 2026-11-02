@@ -659,7 +659,7 @@ class Relay:
             if not self.c.get("private", True):
                 raise Suppress("private_disabled")
             if (chat.id == self.own_id or chat.id in self.c.get("ignore_users", set())
-                    or getattr(chat, "bot", False) or getattr(chat, "support", False)
+                    or getattr(chat, "support", False)
                     or getattr(chat, "deleted", False)):
                 raise Suppress("private_excluded")
             title = utils.get_display_name(chat) or "Telegram 用户"
