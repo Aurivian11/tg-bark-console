@@ -54,6 +54,18 @@ class ControlTests(unittest.TestCase):
   for hhmm,want in [('23:29',False),('23:30',True),('00:59',True),('01:00',False)]:
    self.assertEqual(c.quiet_now(env,datetime.fromisoformat('2026-10-31T'+hhmm+':00+08:00')),want)
   self.assertFalse(c.quiet_now({'TG_QUIET_WINDOWS':'[]'}))
+ def test_end_of_day_quiet_window_round_trip(self):
+  env=c.validate_settings({'quiet_windows':[['00:00','24:00'],['23:30','24:00']]},self.env)
+  self.assertEqual(c.settings_view(env)['quiet_windows'],[['00:00','24:00'],['23:30','24:00']])
+  for hhmm in ('00:00','12:00','23:59'):
+   self.assertTrue(c.quiet_now(env,datetime.fromisoformat('2026-10-31T'+hhmm+':00+08:00')))
+  env=c.validate_settings({'quiet_windows':[['23:30','24:00']]},self.env)
+  self.assertFalse(c.quiet_now(env,datetime.fromisoformat('2026-10-31T00:00:00+08:00')))
+ def test_sound_name_validation_matches_form(self):
+  for name in ('tri_tone','bell','custom-tone_2'):
+   self.assertEqual(c.validate_settings({'sound':name},self.env)['BARK_SOUND'],name)
+  for name in ('custom.caf','bell tone','x;cmd'):
+   with self.assertRaises(c.ControlError):c.validate_settings({'sound':name},self.env)
  def test_save_inactive_does_not_start(self):
   c.save({'sound':'bell'});self.assertEqual(c.read_env()['BARK_SOUND'],'bell');c.run_systemctl.assert_not_called()
  def test_save_failure_restores_exact_env(self):
@@ -116,14 +128,15 @@ class RelayConfigTests(unittest.TestCase):
   asyncio.run(check())
 
 class LoginTests(unittest.TestCase):
- def run_bridge(self,lines,need_password=False):
+ def run_bridge(self,lines,need_password=False,connect_error=None):
   temp=tempfile.TemporaryDirectory(prefix='console-login-tests-');root=Path(temp.name);events=[];clients=[]
   class FakeClient:
    def __init__(self,path,*args,**kwargs):
     clients.append(self);self.disconnected=False
     with sqlite3.connect(path+'.session') as db:
      db.execute('create table sessions(auth_key blob)');db.execute('insert into sessions values(?)',(b'fake',))
-   async def connect(self):pass
+   async def connect(self):
+    if connect_error:raise connect_error
    async def disconnect(self):self.disconnected=True
    async def send_code_request(self,phone):return SimpleNamespace(phone_code_hash='dummy')
    async def sign_in(self,**kwargs):
@@ -153,6 +166,13 @@ class LoginTests(unittest.TestCase):
    self.assertTrue(stage.is_dir());self.assertEqual((stage/'credentials.json').stat().st_mode&0o777,0o600)
    creds=json.loads((stage/'credentials.json').read_text());self.assertTrue(creds['authorized']);self.assertNotIn('password',creds);self.assertNotIn('code',creds)
    rendered=json.dumps(events);self.assertNotIn('correct',rendered);self.assertNotIn('12345',rendered);self.assertNotIn('2'*32,rendered)
+  finally:temp.cleanup()
+ def test_connection_failure_has_telegram_error_and_cleans_stage(self):
+  temp,root,events,clients=self.run_bridge([{'api_id':123456,'api_hash':'2'*32,'phone':'+12345678901'}],connect_error=OSError('synthetic connection failure'))
+  try:
+   self.assertEqual(events[-1]['code'],'telegram_login_failed');self.assertFalse(events[-1]['retryable'])
+   self.assertTrue(clients[0].disconnected);self.assertEqual(list((root/'agent/pending').iterdir()),[])
+   self.assertNotIn('synthetic connection failure',json.dumps(events))
   finally:temp.cleanup()
  def test_eof_discards_unfinished_session(self):
   temp,root,events,clients=self.run_bridge([{'api_id':123456,'api_hash':'2'*32,'phone':'+12345678901'}])

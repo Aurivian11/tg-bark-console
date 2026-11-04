@@ -16,14 +16,36 @@ def step(name,message):emit('progress',step=name,message=message)
 def atomic(path,text,mode=0o600):
  path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
  temp=path.with_name(path.name+'.new');temp.write_text(text);temp.chmod(mode);os.replace(temp,path)
-def run(args,timeout=300,ok=(0,)):
- try:r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=timeout,env={**os.environ,'DEBIAN_FRONTEND':'noninteractive','PIP_NO_CACHE_DIR':'1','PYTHONDONTWRITEBYTECODE':'1'})
+def run(args,timeout=300,ok=(0,),umask=-1):
+ try:r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=timeout,umask=umask,env={**os.environ,'DEBIAN_FRONTEND':'noninteractive','PIP_NO_CACHE_DIR':'1','PYTHONDONTWRITEBYTECODE':'1'})
  except subprocess.TimeoutExpired:raise InstallError('command_timeout','安装步骤超时，可在当前任务重试。')
  log=Path('/var/log/tg-bark-installer.log')
  with log.open('a') as f:f.write('\n'+r.stdout[-32768:])
  log.chmod(0o600)
  if r.returncode not in ok:raise InstallError('command_failed','安装步骤失败，详细记录保存在目标服务器 /var/log/tg-bark-installer.log。')
  return r.stdout
+
+def listening_ports():
+ ports=set()
+ for name in ('tcp','tcp6'):
+  try:rows=(Path('/proc/net')/name).read_text().splitlines()[1:]
+  except FileNotFoundError:
+   if name=='tcp6':continue
+   raise InstallError('port_check_failed','无法读取系统 TCP 监听状态。')
+  except OSError:raise InstallError('port_check_failed','无法读取系统 TCP 监听状态。')
+  for row in rows:
+   fields=row.split()
+   if len(fields)<4 or fields[3]!='0A':continue
+   try:ports.add(int(fields[1].rsplit(':',1)[1],16))
+   except (IndexError,ValueError):continue
+ return ports
+
+def make_venv_readable(path):
+ path=Path(path)
+ if path.is_symlink():raise InstallError('unsafe_venv','Python 环境目录不能是符号链接。')
+ for item in (path,*path.rglob('*')):
+  if item.is_symlink():continue
+  item.chmod(0o755 if item.is_dir() or item.stat().st_mode&0o111 else 0o644)
 
 def download(url,path,digest):
  req=urllib.request.Request(url,headers={'User-Agent':'tg-bark-console/1.0'})
@@ -55,8 +77,7 @@ def main():
   if not ours and any(Path(p).exists() for p in ('/opt/tg-bark-relay','/etc/tg-bark-relay/relay.env','/etc/systemd/system/bark-server.service')):raise InstallError('existing_service','目标已有通知服务，已停止安装以避免覆盖。')
   if shutil.disk_usage('/').free<600*1024*1024:raise InstallError('disk_space','目标可用磁盘不足 600 MB。')
   if not ours:
-   listeners=run(['ss','-H','-ltn'])
-   if any(line.split()[3].rsplit(':',1)[-1] in ('80','443') for line in listeners.splitlines() if len(line.split())>=4):raise InstallError('port_conflict','目标 80 或 443 端口被占用，未修改现有业务。')
+   if listening_ports() & {80,443}:raise InstallError('port_conflict','目标 80 或 443 端口被占用，未修改现有业务。')
   STATE.parent.mkdir(parents=True,exist_ok=True);STATE.parent.chmod(0o700)
   def mark(phase):atomic(STATE,json.dumps({'install_id':install_id,'host':host,'phase':phase,'updated':time.time()}))
   UNIT.mkdir(parents=True,exist_ok=True)
@@ -79,8 +100,9 @@ def main():
    source=bundle/name
    if not source.is_file():raise InstallError('missing_bundle','安装包缺少配置助手。')
    compile(source.read_text(),str(source),'exec');shutil.copy2(source,Path('/opt/tg-bark-console-agent')/name);(Path('/opt/tg-bark-console-agent')/name).chmod(0o644)
-  run(['python3','-m','venv','/opt/tg-bark-relay/venv'])
-  run(['/opt/tg-bark-relay/venv/bin/pip','install','--no-cache-dir','Telethon==1.45.0','aiohttp==3.14.5','tzdata'],600)
+  run(['python3','-m','venv','/opt/tg-bark-relay/venv'],umask=0o022)
+  run(['/opt/tg-bark-relay/venv/bin/pip','install','--no-cache-dir','Telethon==1.45.0','aiohttp==3.14.5','tzdata'],600,umask=0o022)
+  make_venv_readable('/opt/tg-bark-relay/venv')
   url='https://'+('['+host+']' if ':' in host else host)
   env=Path('/etc/tg-bark-relay/relay.env')
   if not env.exists():

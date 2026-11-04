@@ -13,7 +13,8 @@ function globalMessage(value, kind='') { const element=$('#global-message'); ele
 function errorMessage(data) { if (typeof data?.error?.message==='string') return data.error.message; if (typeof data?.detail==='string') return data.detail; if (typeof data?.message==='string') return data.message; return '操作未完成，请检查配置后重试。'; }
 async function api(path, options={}) {
  const {body, method=body===undefined?'GET':'POST'}=options;
- const controller=new AbortController(); const timeout=setTimeout(()=>controller.abort(),135000);
+ const longMutation=method==='POST'&&/^\/api\/(?:local|deployments\/[^/]+)\/(?:settings|activate|service)$/.test(path);
+ const controller=new AbortController(); const timeout=setTimeout(()=>controller.abort(),longMutation?320000:135000);
  try {
   const headers={'Accept':'application/json'};
   if(body!==undefined) headers['Content-Type']='application/json';
@@ -79,20 +80,20 @@ function settingsMarkup(scope) {
  return '<h3 class="settings-section-title">Bark 接收设备</h3><p class="settings-section-description">填入接收手机生成的地址和推送 Key。</p>'+
  '<label class="field">Bark 服务器地址<input name="bark_url" type="url" required placeholder="https://你的服务器地址" autocomplete="off" spellcheck="false" maxlength="300"></label>'+
  '<label class="field">推送 Key 或完整链接<input name="bark_key" type="password" autocomplete="off" placeholder="'+(scope==='local'?'留空保留现有 Key':'粘贴手机 Bark 生成的推送链接或 Key')+'" maxlength="512"><small>'+(scope==='local'?'密钥已保存时不会回显。':'先在手机 Bark 的服务器列表中添加上方地址。')+'</small></label>'+
- '<label class="field">提示音名称<input name="sound" list="'+scope+'-sounds" value="tri_tone" required pattern="[A-Za-z0-9_.-]{1,64}" maxlength="64"><datalist id="'+scope+'-sounds"><option value="tri_tone">三全音</option><option value="bell">铃声</option><option value="default">默认</option></datalist><small>自定义提示音需要先导入手机 Bark；三全音使用 tri_tone。</small></label>'+
+ '<label class="field">提示音名称<input name="sound" list="'+scope+'-sounds" value="tri_tone" required pattern="(?:[A-Za-z0-9_]|-){1,64}" maxlength="64"><datalist id="'+scope+'-sounds"><option value="tri_tone">三全音</option><option value="bell">铃声</option><option value="default">默认</option></datalist><small>自定义提示音需要先导入手机 Bark；三全音使用 tri_tone。</small></label>'+
  '<h3 class="settings-section-title">提醒范围</h3>'+
- '<div class="toggle-row"><div class="toggle-copy"><strong>个人私聊</strong><p>提醒他人发来的普通私聊消息。</p></div><label class="switch"><input name="private_enabled" type="checkbox" checked aria-label="开启个人私聊提醒"><span></span></label></div>'+
+ '<div class="toggle-row"><div class="toggle-copy"><strong>个人私聊</strong><p>提醒用户和机器人发来的私聊消息。</p></div><label class="switch"><input name="private_enabled" type="checkbox" checked aria-label="开启个人私聊提醒"><span></span></label></div>'+
  '<div class="toggle-row"><div class="toggle-copy"><strong>未静音频道</strong><p>跟随 Telegram 频道的通知设置。</p></div><label class="switch"><input name="channels_enabled" type="checkbox" checked aria-label="开启未静音频道提醒"><span></span></label></div>'+
  '<h3 class="settings-section-title">指定群 · 全部新消息</h3><p class="settings-section-description">从已缓存聊天中选择，或填写群 ID；规则仅对群组生效，不补发历史消息。</p>'+
  '<div class="group-selector" id="'+scope+'-group-selector"></div><label class="field">群 ID（每行一个，也可用逗号分隔）<textarea name="all_message_group_ids" rows="2" placeholder="例如 -123456789" spellcheck="false"></textarea></label>'+
- '<h3 class="settings-section-title">安静时段</h3><p class="settings-section-description">使用北京时间；这些时段的消息会跳过，结束后不补发。</p><div class="quiet-controls" id="'+scope+'-quiet-rows"></div><button type="button" class="text-button quiet-add" data-quiet-add="'+scope+'">＋ 添加时段</button>'+
+ '<h3 class="settings-section-title">安静时段</h3><p class="settings-section-description">使用北京时间；这些时段的消息会跳过，结束后不补发。结束时间可填 24:00，表示当天结束。</p><div class="quiet-controls" id="'+scope+'-quiet-rows"></div><button type="button" class="text-button quiet-add" data-quiet-add="'+scope+'">＋ 添加时段</button>'+
  '<div class="subtle-note">ⓘ 故障和恢复通知保持关闭，运行情况可在控制台查看。</div>';
 }
 function addQuiet(scope,pair=['00:00','00:10']) {
  const container=$('#'+scope+'-quiet-rows');if(container.children.length>=8){toast('最多添加 8 个安静时段');return;}
  const row=document.createElement('div');row.className='quiet-window';
  const start=document.createElement('input');start.type='time';start.required=true;start.value=pair[0];start.setAttribute('aria-label','安静时段开始时间');
- const end=document.createElement('input');end.type='time';end.required=true;end.value=pair[1];end.setAttribute('aria-label','安静时段结束时间');
+ const end=document.createElement('input');end.type='text';end.required=true;end.value=pair[1];end.maxLength=5;end.placeholder='HH:mm';end.autocomplete='off';end.pattern='(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00)';end.title='结束时间使用 HH:mm，可填 24:00 表示当天结束';end.setAttribute('aria-label','安静时段结束时间（可填24:00）');
  const sep=document.createElement('span');sep.textContent='至';const remove=document.createElement('button');remove.type='button';remove.className='quiet-remove';remove.textContent='×';remove.setAttribute('aria-label','删除这个安静时段');remove.addEventListener('click',()=>row.remove());
  row.append(start,sep,end,remove);container.append(row);
 }
@@ -165,9 +166,9 @@ function renderJob(job) {
  if(job.phase==='preflight'){const ok=(job.checks||[]).every(c=>c.ok);$('#preflight-result').hidden=false;$('#preflight-badge').className='badge '+(ok?'success':'error');text('preflight-badge',ok?'检查通过':'需要处理');$('#install-button').disabled=!ok;message('preflight-message',ok?'':'请处理上面的冲突后重新连接。');}
  const progress=$('#progress-list');progress.replaceChildren();(job.progress||[]).forEach(item=>{const li=document.createElement('li');li.textContent=item.message||item.step||'正在处理';progress.append(li);});
  if(job.progress?.length)text('install-current',job.progress[job.progress.length-1].message||'正在安装…');
- if(job.phase==='installing'){$('#progress-fill').className='running';if(state.step<2)setStep(2);}
- if(job.phase==='ready'){$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3){fillSettings('remote',{...defaults,bark_url:barkAddress(job.host)});text('new-bark-url',barkAddress(job.host));setStep(3);}}
- if(job.phase==='error'||job.phase==='expired'){clearTimeout(state.poll);message('install-message',job.error?.message||'安装任务已结束，请检查连接后重试。');$('#retry-connect-button').hidden=false;if(state.step<2)setStep(2);$('#progress-fill').className='failed';}
+ if(job.phase==='installing'){$('#progress-fill').className='running';$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');if(state.step<2)setStep(2);}
+ if(job.phase==='ready'){$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3){fillSettings('remote',{...defaults,bark_url:barkAddress(job.host)});text('new-bark-url',barkAddress(job.host));setStep(3);}}
+ if(job.phase==='error'||job.phase==='expired'){clearTimeout(state.poll);message('install-message',job.error?.message||'安装任务已结束，请检查连接后重试。');$('#retry-install-button').hidden=job.phase!=='error';$('#retry-connect-button').hidden=false;if(state.step<2)setStep(2);$('#progress-fill').className='failed';}
 }
 async function pollJob() {
  clearTimeout(state.poll);if(!state.job||!state.authenticated)return;
@@ -181,7 +182,7 @@ async function testNotification(scope,button) {
  await busy(button,async()=>{const id=scope==='local'?null:'done-message';try{const result=await api((scope==='local'?'/api/local':telegramBase('remote'))+'/test',{body:{}});const notice=result.skipped==='quiet_hours'?'当前处于安静时段，测试通知已跳过。':result.accepted?'测试通知已提交，请查看手机是否收到。':'测试请求已完成，请查看手机。';if(id)message(id,notice,'success');else toast(notice);}catch(err){if(id)message(id,err.message);else globalMessage(err.message);}});
 }
 function resetDeployment() {
- clearTimeout(state.poll);state.job=null;state.remoteTicket=null;state.step=1;resetTelegram('remote');$('#connect-form').elements.password.value='';$('#preflight-result').hidden=true;$('#retry-connect-button').hidden=true;$('#progress-list').replaceChildren();$('#progress-fill').className='';['connect-message','preflight-message','install-message','remote-settings-message','done-message'].forEach(id=>message(id,''));setStep(1);
+ clearTimeout(state.poll);state.job=null;state.remoteTicket=null;state.step=1;resetTelegram('remote');$('#connect-form').elements.password.value='';$('#preflight-result').hidden=true;$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;$('#progress-list').replaceChildren();$('#progress-fill').className='';['connect-message','preflight-message','install-message','remote-settings-message','done-message'].forEach(id=>message(id,''));setStep(1);
 }
 ['local','remote'].forEach(scope=>{$('#'+scope+'-settings-fields').innerHTML=settingsMarkup(scope);$('#'+scope+'-telegram').innerHTML=telegramMarkup(scope);fillSettings(scope,defaults);bindTelegram(scope);});
 document.addEventListener('click',event=>{const nav=event.target.closest('[data-view]');if(nav){event.preventDefault();route(nav.dataset.view);}const quiet=event.target.closest('[data-quiet-add]');if(quiet)addQuiet(quiet.dataset.quietAdd);const restart=event.target.closest('[data-tg-restart]');if(restart)resetTelegram(restart.dataset.tgRestart);});
@@ -196,7 +197,9 @@ async function serviceAction(button,operation){await busy(button,async()=>{try{c
 $('#service-toggle').addEventListener('click',event=>serviceAction(event.currentTarget,event.currentTarget.dataset.operation));
 $('#restart-button').addEventListener('click',event=>serviceAction(event.currentTarget,'restart'));
 $('#connect-form').addEventListener('submit',event=>{event.preventDefault();const f=event.currentTarget;busy($('button[type="submit"]',f),async()=>{message('connect-message','正在连接并检查环境…','info');$('#preflight-result').hidden=true;try{const body={host:f.elements.host.value.trim(),port:Number(f.elements.port.value),username:'root',password:f.elements.password.value};f.elements.password.value='';const result=await api('/api/deployments',{body});renderJob(result);message('connect-message','');}catch(err){message('connect-message',err.message);}});});
-$('#install-button').addEventListener('click',event=>busy(event.currentTarget,async()=>{if(!state.job)return;message('preflight-message','');try{const result=await api('/api/deployments/'+encodeURIComponent(state.job.id)+'/install',{body:{fingerprint:state.job.fingerprint}});setStep(2);renderJob(result);pollJob();}catch(err){message('preflight-message',err.message);}}));
+async function installCurrentJob(button,messageId){await busy(button,async()=>{if(!state.job)return;message(messageId,'');try{const result=await api('/api/deployments/'+encodeURIComponent(state.job.id)+'/install',{body:{fingerprint:state.job.fingerprint}});setStep(2);renderJob(result);pollJob();}catch(err){message(messageId,err.message);}});}
+$('#install-button').addEventListener('click',event=>installCurrentJob(event.currentTarget,'preflight-message'));
+$('#retry-install-button').addEventListener('click',event=>installCurrentJob(event.currentTarget,'install-message'));
 $('#remote-settings').addEventListener('submit',event=>{event.preventDefault();const f=event.currentTarget;busy($('button[type="submit"]',f),async()=>{message('remote-settings-message','正在保存配置并启用服务…','info');try{if(!state.remoteTicket)throw new Error('请先完成 Telegram 登录验证。');const settings=readSettings('remote');f.elements.bark_key.value='';await api(telegramBase('remote')+'/activate',{body:{ticket:state.remoteTicket,settings}});completeDeployment();}catch(err){message('remote-settings-message',err.message);}});});
 $('#remote-test-button').addEventListener('click',event=>testNotification('remote',event.currentTarget));
 $('#copy-bark-url').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#new-bark-url').textContent);toast('Bark 地址已复制');}catch(_){toast('无法自动复制，请长按选择上方地址。');}});

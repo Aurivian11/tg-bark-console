@@ -182,6 +182,24 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post('/api/local/activate',
             headers=headers, json=activation)).status_code, 403)
 
+    async def test_telegram_login_errors_do_not_report_admin_password(self):
+        headers = await self.login()
+        cases = {'telegram_login_failed': 'Telegram', 'login_failed': 'Telegram',
+                 'phone_invalid': '手机号', 'code_expired': '验证码已过期',
+                 'timeout': '登录等待超时', 'attempt_limit': '尝试次数过多'}
+        for code, expected in cases.items():
+            with self.subTest(code=code), patch.object(FakeLogin, 'exchange',
+                    AsyncMock(return_value={'event': 'error', 'code': code,
+                                            'retryable': False})):
+                response = await self.client.post('/api/local/telegram/start',
+                    headers=headers, json={'phone': '+441234567890'})
+            data = response.json()
+            self.assertFalse(data['ok'])
+            self.assertIn(expected, data['error']['message'])
+            self.assertNotIn('管理密码', data['error']['message'])
+            self.assertNotIn('local', self.owner(headers).flows)
+        self.assertEqual(console.public_error('login_failed')['message'], '管理密码不正确。')
+
     async def test_mock_install_owner_lock_and_fingerprint(self):
         headers = await self.login()
         await self.login(self.other)

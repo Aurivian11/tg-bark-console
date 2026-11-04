@@ -22,9 +22,11 @@ class InstallerTests(unittest.TestCase):
     return root/str(p).lstrip('/') if p.is_absolute() and not str(p).startswith(str(root)) else p
    path('/etc').mkdir();path('/etc/os-release').write_text('ID=debian\nVERSION_ID="12"\n')
    path('/run/lock').mkdir(parents=True);path('/var/log').mkdir(parents=True)
-   source=Path(__file__).parent/'bundle';calls=[]
+   path('/proc/net').mkdir(parents=True);path('/proc/net/tcp').write_text('header\n');path('/proc/net/tcp6').write_text('header\n')
+   source=Path(__file__).parent/'bundle';calls=[];call_options=[]
    def run(argv,*a,**kw):
-    calls.append(argv)
+    calls.append(argv);call_options.append((argv,kw))
+    if '-m' in argv and 'venv' in argv:path('/opt/tg-bark-relay/venv').mkdir(parents=True,exist_ok=True)
     if '--install-cert' in argv:
      path('/etc/bark/tls/fullchain.pem').write_text('fake-cert')
      path('/etc/bark/tls/key.pem').write_text('fake-key')
@@ -50,7 +52,25 @@ class InstallerTests(unittest.TestCase):
    self.assertFalse(any('tg-bark-relay.service' in c and 'enable' in c for c in calls))
    self.assertEqual(path('/etc/tg-bark-relay/relay.env').stat().st_mode&0o777,0o600)
    self.assertEqual(json.loads(x.STATE.read_text())['phase'],'ready')
+   environment_steps=[kw for cmd,kw in call_options if ('-m' in cmd and 'venv' in cmd) or cmd[0].endswith('/bin/pip')]
+   self.assertEqual(len(environment_steps),2)
+   self.assertTrue(all(kw.get('umask')==0o022 for kw in environment_steps))
+   self.assertEqual(path('/opt/tg-bark-relay/venv').stat().st_mode&0o777,0o755)
  def test_ipv4_bootstrap(self):self.simulate('93.184.216.34')
  def test_ipv6_bootstrap(self):self.simulate('2606:4700:4700::1111')
+
+class PortPreflightTests(unittest.TestCase):
+ def test_proc_listeners_and_ipv6_optional(self):
+  import install_remote as installer
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);(root/'tcp').write_text('header\n 0: 00000000:0050 00000000:0000 0A\n 1: 00000000:01BB 00000000:0000 01\n')
+   with patch.object(installer,'Path',return_value=root):self.assertEqual(installer.listening_ports(),{80})
+   (root/'tcp6').write_text('header\n 0: 0000:01BB 0000:0000 0A\n')
+   with patch.object(installer,'Path',return_value=root):self.assertEqual(installer.listening_ports(),{80,443})
+ def test_unreadable_ipv4_table_fails_closed(self):
+  import install_remote as installer
+  with tempfile.TemporaryDirectory() as temp,patch.object(installer,'Path',return_value=Path(temp)):
+   with self.assertRaises(installer.InstallError) as result:installer.listening_ports()
+   self.assertEqual(result.exception.code,'port_check_failed')
 
 if __name__=='__main__':unittest.main()

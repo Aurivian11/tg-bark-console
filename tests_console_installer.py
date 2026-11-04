@@ -1,5 +1,5 @@
 """Offline tests; never invoke installation on the host."""
-import contextlib, hashlib, io, json, os, tempfile, unittest
+import contextlib, hashlib, io, json, os, pwd, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 import install_console as m
@@ -41,4 +41,58 @@ class ConsoleInstallerTests(unittest.TestCase):
    root=Path(temp);(root/'deploy').mkdir();(root/'deploy/nginx.conf').write_text('listen 9443 ssl http2;\nproxy_request_buffering off;')
    with patch.object(m,'DEST',root):text=m.nginx_text(9444)
    self.assertIn('listen 9444 ssl http2;',text);self.assertIn('listen [::]:9444 ssl http2;',text);self.assertIn('proxy_request_buffering off;',text)
+class FreshInstallPermissionTests(unittest.TestCase):
+ def test_copy_roots_are_readable_with_private_umask(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);root.chmod(0o755);src=root/'src';dst=root/'dst';src.mkdir()
+   for name in m.COPY_DIRS:
+    (src/name).mkdir();(src/name/'sample.txt').write_text('readable')
+   previous=os.umask(0o077)
+   try:
+    with patch.object(m,'SOURCE',src),patch.object(m,'DEST',dst):m.copy_sources()
+   finally:os.umask(previous)
+   for name in m.COPY_DIRS:
+    self.assertEqual((dst/name).stat().st_mode&0o777,0o755)
+    self.assertEqual((dst/name/'sample.txt').stat().st_mode&0o777,0o644)
+   (dst/'static').chmod(0o700)
+   with patch.object(m,'SOURCE',dst),patch.object(m,'DEST',dst):m.copy_sources()
+   self.assertEqual((dst/'static').stat().st_mode&0o777,0o755)
+   if os.geteuid()==0:
+    user=pwd.getpwnam('nobody')
+    result=subprocess.run([sys.executable,'-B','-c','from pathlib import Path; assert Path(__import__("sys").argv[1]).read_text()=="readable"',str(dst/'static/sample.txt')],user=user.pw_uid,group=user.pw_gid,extra_groups=(),capture_output=True,text=True)
+    self.assertEqual(result.returncode,0,result.stderr)
+ @unittest.skipUnless(os.geteuid()==0,'non-root runtime validation needs root to drop privileges')
+ def test_real_venv_private_permissions_repaired_without_following_symlinks(self):
+  import install_remote as bootstrap
+  user=pwd.getpwnam('nobody')
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);root.chmod(0o755)
+   for number,installer in enumerate((m,bootstrap)):
+    env=root/('venv'+str(number))
+    subprocess.run([sys.executable,'-m','venv','--without-pip',str(env)],umask=0o077,check=True,capture_output=True)
+    outside=root/('private'+str(number));outside.write_text('secret');outside.chmod(0o600)
+    (env/'outside-link').symlink_to(outside)
+    def execute():
+     return subprocess.run([str(env/'bin/python'),'-B','-c','print("ready")'],user=user.pw_uid,group=user.pw_gid,extra_groups=(),capture_output=True,text=True)
+    with self.assertRaises(PermissionError):execute()
+    installer.make_venv_readable(env)
+    result=execute();self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),'ready')
+    self.assertEqual(outside.stat().st_mode&0o777,0o600)
+ def test_venv_creation_uses_explicit_public_umask(self):
+  with tempfile.TemporaryDirectory() as temp:
+   env=Path(temp)/'venv';previous=os.umask(0o077)
+   try:m.command([sys.executable,'-m','venv','--without-pip',str(env)],umask=0o022)
+   finally:os.umask(previous)
+   self.assertEqual(env.stat().st_mode&0o777,0o755)
+ def test_proc_listener_ownership_without_ss(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);(root/'net').mkdir();(root/'123/fd').mkdir(parents=True)
+   (root/'net/tcp').write_text('header\n 0: 0100007F:2380 00000000:0000 0A 0:0 00:0 0 0 0 4242\n')
+   (root/'net/tcp6').write_text('header\n 0: 0000:24E3 0000:0000 0A 0:0 00:0 0 0 0 5252\n')
+   (root/'123/fd/4').symlink_to('socket:[4242]')
+   def mapped(value):
+    value=str(value)
+    return root/value.removeprefix('/proc').lstrip('/') if value=='/proc' or value.startswith('/proc/') else Path(value)
+   with patch.object(m,'Path',side_effect=mapped),patch.object(m,'command',side_effect=AssertionError('must not execute ss')):
+    self.assertEqual(m.listeners(),{9088:{123},9443:set()})
 if __name__=='__main__':unittest.main(verbosity=2)

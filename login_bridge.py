@@ -100,7 +100,7 @@ async def main():
     except errors.FloodWaitError as exc:emit('error',code='rate_limited',message='Telegram 暂时限制登录请求，请稍后再试。',retryable=False,retry_after=min(int(exc.seconds),86400))
     except (ValueError,TypeError,KeyError):emit('error',code='request_invalid',message='登录请求格式不正确。',retryable=False)
     except errors.PhoneNumberInvalidError:emit('error',code='phone_invalid',message='Telegram 不接受这个手机号，请核对国家区号。',retryable=False)
-    except Exception:emit('error',code='login_failed',message='Telegram 登录未完成，请稍后重试。',retryable=False)
+    except Exception:emit('error',code='telegram_login_failed',message='Telegram 登录未完成，请稍后重试。',retryable=False)
     finally:
         if client is not None:
             try:await asyncio.wait_for(client.disconnect(),5)

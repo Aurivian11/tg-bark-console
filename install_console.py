@@ -20,9 +20,9 @@ COPY_DIRS=('static','bundle','deploy')
 UNITS=('tg-bark-console-agent.service','tg-bark-console.service','tg-bark-console-cert-refresh.service','tg-bark-console-cert-refresh.timer')
 class InstallError(Exception):pass
 
-def command(args,timeout=30,check=True,input_text=None):
+def command(args,timeout=30,check=True,input_text=None,umask=-1):
     try:
-        p=subprocess.run(args,input=input_text,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,env={**os.environ,'DEBIAN_FRONTEND':'noninteractive','PIP_NO_CACHE_DIR':'1','PYTHONDONTWRITEBYTECODE':'1'})
+        p=subprocess.run(args,input=input_text,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,umask=umask,env={**os.environ,'DEBIAN_FRONTEND':'noninteractive','PIP_NO_CACHE_DIR':'1','PYTHONDONTWRITEBYTECODE':'1'})
     except (OSError,subprocess.TimeoutExpired) as exc:
         raise InstallError('命令无法完成：'+str(args[0])) from exc
     if check and p.returncode:
@@ -63,15 +63,41 @@ def unit_pid(unit):
     except ValueError:return 0
 
 def listeners():
-    p=command(['ss','-H','-ltnp'])
-    result={}
-    for line in p.stdout.splitlines():
-        columns=line.split()
-        if len(columns)<4:continue
-        try:port=int(columns[3].rsplit(':',1)[1])
-        except (IndexError,ValueError):continue
-        result.setdefault(port,set()).update(int(x) for x in re.findall(r'pid=(\d+)',line))
+    # /proc is present on supported Linux hosts even when iproute2/ss is absent.
+    result={};socket_ports={}
+    for name in ('tcp','tcp6'):
+        path=Path('/proc/net')/name
+        try:rows=path.read_text().splitlines()[1:]
+        except FileNotFoundError:
+            if name=='tcp6':continue
+            raise InstallError('无法读取系统 TCP 监听状态。')
+        except OSError:raise InstallError('无法读取系统 TCP 监听状态。')
+        for line in rows:
+            fields=line.split()
+            if len(fields)<10 or fields[3]!='0A':continue
+            try:port=int(fields[1].rsplit(':',1)[1],16)
+            except (ValueError,IndexError):continue
+            result.setdefault(port,set());socket_ports.setdefault(fields[9],set()).add(port)
+    if not socket_ports:return result
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdecimal():continue
+        try:fds=list((proc/'fd').iterdir())
+        except OSError:continue
+        for fd in fds:
+            try:target=os.readlink(fd)
+            except OSError:continue
+            if target.startswith('socket:[') and target.endswith(']'):
+                for port in socket_ports.get(target[8:-1],()):result[port].add(int(proc.name))
     return result
+
+def make_venv_readable(path):
+    # Virtual environments contain code, not credentials. Fix interrupted older installs too.
+    path=Path(path)
+    if path.is_symlink():raise InstallError('Python 环境目录不能是符号链接。')
+    for item in (path,*path.rglob('*')):
+        if item.is_symlink():continue
+        mode=0o755 if item.is_dir() or item.stat().st_mode&0o111 else 0o644
+        item.chmod(mode)
 
 def has_console_port(port):
     if not NGINX_CONFIG.is_file() or not (CONFIG/'console.env').is_file():return False
@@ -113,13 +139,14 @@ def check(host,port):
     return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'relay_present':present,'resume_bootstrap':resume,'checks':checks}
 def copy_sources():
     DEST.mkdir(parents=True,exist_ok=True);DEST.chmod(0o755)
-    if SOURCE==DEST:return
     for name in COPY_FILES:
         path=SOURCE/name
         if path.exists():
             if path.is_symlink() or not path.is_file():raise InstallError('拒绝复制非普通源码文件。')
             atomic(DEST/name,path.read_bytes(),0o644)
     for directory in COPY_DIRS:
+        if (SOURCE/directory).is_symlink():raise InstallError('源码目录不能包含符号链接。')
+        (DEST/directory).mkdir(parents=True,exist_ok=True);(DEST/directory).chmod(0o755)
         for path in (SOURCE/directory).rglob('*'):
             if path.is_symlink():raise InstallError('源码目录不能包含符号链接。')
             if '__pycache__' in path.parts or path.suffix=='.pyc':continue
@@ -163,8 +190,9 @@ def perform(host,port,report):
     if not had_nginx and default.is_symlink() and default.resolve()==Path('/etc/nginx/sites-available/default'):default.unlink()
     try:pwd.getpwnam('tg-console')
     except KeyError:command(['useradd','--system','--home-dir','/var/lib/tg-bark-console','--shell','/usr/sbin/nologin','tg-console'])
-    command([sys.executable,'-m','venv',str(DEST/'venv')],timeout=120)
-    command([str(DEST/'venv/bin/pip'),'install','--no-cache-dir','-r',str(DEST/'requirements.txt')],timeout=600)
+    command([sys.executable,'-m','venv',str(DEST/'venv')],timeout=120,umask=0o022)
+    command([str(DEST/'venv/bin/pip'),'install','--no-cache-dir','-r',str(DEST/'requirements.txt')],timeout=600,umask=0o022)
+    make_venv_readable(DEST/'venv')
     AGENT.mkdir(parents=True,exist_ok=True);AGENT.chmod(0o755)
     for name in ('control.py','login_bridge.py'):atomic(AGENT/name,(DEST/name).read_bytes(),0o644)
     # Root wrappers are not sudo grants; the web process uses the Unix broker.

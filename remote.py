@@ -87,7 +87,7 @@ class SSH:
             {'name':'architecture','ok':f.get('machine')=='x86_64','message':'x86_64 架构'},
             {'name':'ports','ok':f.get('port_0050')==f.get('port_01BB')=='free','message':'80 / 443 端口空闲'},
             {'name':'existing','ok':f.get('existing')=='0','message':'没有已存在的 Bark / 转发服务'},
-            {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=400*1024,'message':'至少 400 MB 可用磁盘'}]
+            {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=600*1024,'message':'至少 600 MB 可用磁盘'}]
     def control(self, action, payload):
         text=self.capture(HELPER,{'action':action,'payload':payload},timeout=300 if action in ('save','activate','service') else 40)
         try:

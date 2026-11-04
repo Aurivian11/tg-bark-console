@@ -109,7 +109,9 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 
 ## 安装控制台
 
-将完整源码放在目标服务器任意目录中，然后在源码目录执行。以下占位内容需要替换为自己的公网 IP。
+先下载完整仓库并上传到目标服务器、解压，进入含 `install_console.py` 的源码目录。若仓库为私有仓库，需要先登录有访问权限的 GitHub 账号，再通过 **Code → Download ZIP** 下载；保留 `static`、`bundle` 和 `deploy` 等目录，不要只下载单个安装脚本。
+
+服务器需已安装 Python 3。缺少时，先以 root 执行 `apt-get update`，再执行 `apt-get install -y python3 python3-venv`。以下占位内容需要替换为自己的公网 IP。
 
 ```sh
 python3 install_console.py --host YOUR_PUBLIC_IP --check
@@ -201,4 +203,6 @@ python3 install_console.py --host YOUR_PUBLIC_IP --check
 
 测试文件可在开发源码中保留；生产核心不依赖它们。不要在生产机上用安装命令代替 `--check` 进行“测试”。
 
-当前验证范围包括已有服务器上的真实认证、CSRF、脱敏读取、配置保存和推送接收，以及安装器的模拟测试和冲突预检。已用演示数据完成桌面与手机视口的截图检查。**尚未完成全新机器的完整安装端到端验收，也未覆盖所有浏览器及完整交互的视觉回归。** iOS 最终展示通知的时间不由服务器保证；APNs 接受请求不代表手机已即时显示。
+2026-11-04 已在 Debian 12 服务器的隔离目录核对 GitHub 源码，重新安装依赖，通过 **58 项自动测试**及 **11 项 Chromium 网页操作场景**。验证覆盖登录、配置保存与重载、全天免打扰、安装失败重试、手机布局，以及真实非 root 账号执行安装后的 Python 环境；详见 [服务器验证记录](docs/validation.md)。
+
+网页端到端检查使用真实浏览器和 FastAPI，SSH 安装、Telegram 验证及 Bark 投递使用模拟服务；正式网页的 HTTPS、登录和状态读取另做实机检查。此前已验证现有通知服务的真实配置保存和手机推送接收。**尚未完成另一台全新服务器从证书申请到 Telegram／手机 Bark 绑定的完整实机验收，也未覆盖所有浏览器。** iOS 最终展示通知的时间不由服务器保证；APNs 接受请求不代表手机已即时显示。
