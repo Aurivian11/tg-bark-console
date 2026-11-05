@@ -40,3 +40,14 @@ Chromium 场景覆盖：正确／错误管理密码、Secure/HttpOnly/SameSite C
 - 正式网页只做登录和读取检查。更新不改变现有通知配置，未重启 Telegram 转发或 Bark。
 - 另一台空白服务器的证书申请、真实 Telegram 登录、手机 Bark 注册及最终接收，仍需要在实际目标机器完成验收。
 - 通过当前检查不代表不存在其他 bug，也不保证所有浏览器、服务商网络或 iOS 推送时延。
+
+
+## 2026-11-05 隔离复测
+
+从提交 `27a116d77aa62a5bd226f16b60444a41e6ebe305` 的干净源码开始，在 Debian 12 x86_64、Python 3.11.2 中创建独立虚拟环境，安装 `requirements.txt`、`Telethon==1.45.0`、`aiohttp==3.14.5` 和 `tzdata`；`pip check` 无依赖冲突。
+
+四个测试脚本分别串行执行：`tests_backend.py` 22 项、`tests_control.py` 20 项、`tests_installer.py` 5 项、`tests_console_installer.py` 11 项，合计 **58 项通过，0 失败、0 跳过**。安装器测试使用系统 Python，并在可遍历的专用临时根目录中完成真实 `nobody` 读取及临时 venv 权限检查。全部 17 个 Python 文件通过内存编译检查，`static/app.js` 通过 Node.js 24.20.0 语法检查。
+
+只读 `install_console.py --check` 使用合成公网 IP 参数检查本机状态，因既有服务占用默认 HTTPS 端口及 80/443 正确拒绝全新安装；这是部署冲突保护，未关闭或改动已有服务。没有执行不带 `--check` 的安装命令；`install_remote.py` 没有只读预检选项，未将其当作 smoke 命令运行。
+
+本轮未复现需要修改应用代码的问题，仅补充验证记录。SSH、Telegram、Bark、服务启停和安装操作均由测试替身完成，测试认证数据及 session 只存在临时目录。未重跑上文历史记录中的 Chromium 界面场景，也未验证真实通知投递、证书签发或完整新机部署。临时环境和测试进程已清理。
