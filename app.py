@@ -33,7 +33,7 @@ ERROR_TEXT={
 'body_too_large':'提交内容过大。','origin_denied':'请求来源不允许。','invalid_phone':'请填写带国家区号的手机号。',
 'expired_code':'验证码已过期，请重新发送。','service_failed':'服务启动失败，已尝试恢复原配置。'}
 ERROR_TEXT.update({'settings_invalid':'通知配置无效，请检查填写内容。','api_invalid':'Telegram API ID 或 API Hash 格式不正确。','bark_key_invalid':'Bark Key 格式不正确。','bark_missing':'请先填写 Bark 地址和设备 Key。','bark_url_invalid':'Bark 地址必须是有效的公网 HTTPS 服务地址。','busy':'另一个配置操作正在进行，请稍后重试。','chats_unavailable':'暂时无法读取聊天列表，请先完成 Telegram 登录。','group_invalid':'请填写有效的群 ID。','health_failed':'服务未通过健康检查，已尝试恢复旧配置。','login_required':'请先完成 Telegram 登录验证。','push_failed':'测试通知发送失败，请检查 Bark 地址和 Key。','quiet_invalid':'免打扰时间格式不正确。','sound_invalid':'铃声名称格式不正确。','telegram_missing':'请先填写 Telegram API 信息并完成登录。','ticket_invalid':'登录授权已失效，请重新登录 Telegram。','service_timeout':'服务操作超时，请查看状态后重试。'})
-ERROR_TEXT.update({'telegram_login_failed':'Telegram 登录未完成，请检查连接后重试。','phone_invalid':'Telegram 不接受这个手机号，请核对国家区号。','code_expired':'验证码已过期，请重新发送。','timeout':'Telegram 登录等待超时，请重新开始。','attempt_limit':'登录尝试次数过多，请重新开始。'})
+ERROR_TEXT.update({'request_invalid':'请求格式不正确，请核对填写内容后重试。','telegram_login_failed':'Telegram 登录未完成，请检查连接后重试。','phone_invalid':'Telegram 不接受这个手机号，请核对国家区号。','code_expired':'验证码已过期，请重新发送。','timeout':'Telegram 登录等待超时，请重新开始。','attempt_limit':'登录尝试次数过多，请重新开始。'})
 class APIError(Exception):
     def __init__(self,code,status=400):self.code=code;self.status=status
 

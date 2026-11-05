@@ -6,6 +6,10 @@ import control
 logging.disable(logging.CRITICAL)
 TIMEOUT=600
 
+class InputError(ValueError):
+    """Malformed caller input, distinct from Telegram RPC/runtime errors."""
+    pass
+
 def emit(event,**fields):
     print(json.dumps(dict(event=event,**fields),ensure_ascii=False),flush=True)
 
@@ -33,28 +37,32 @@ async def main():
     async def receive():
         remain=deadline-time.monotonic()
         if remain<=0:raise asyncio.TimeoutError()
-        line=await asyncio.wait_for(reader.readline(),remain)
+        try:line=await asyncio.wait_for(reader.readline(),remain)
+        except ValueError:raise InputError() from None
         if not line:raise EOFError()
-        if len(line)>32768:raise ValueError()
-        value=json.loads(line)
-        if not isinstance(value,dict):raise ValueError()
+        if len(line)>32768:raise InputError()
+        try:value=json.loads(line)
+        except (ValueError,TypeError):raise InputError() from None
+        if not isinstance(value,dict):raise InputError()
         return value
     client=None;stage=None;keep=False
     try:
         initial=await receive();env=control.read_env()
-        if set(initial)-{'api_id','api_hash','phone'}:raise ValueError()
+        if set(initial)-{'api_id','api_hash','phone'}:raise InputError()
         raw_id=initial.get('api_id') or env.get('TG_API_ID','0')
-        if isinstance(raw_id,bool):raise ValueError()
-        api_id=int(raw_id);api_hash=initial.get('api_hash') or env.get('TG_API_HASH','');phone=initial.get('phone','')
+        if isinstance(raw_id,bool):raise InputError()
+        try:api_id=int(raw_id)
+        except (ValueError,TypeError,OverflowError):raise InputError() from None
+        api_hash=initial.get('api_hash') or env.get('TG_API_HASH','');phone=initial.get('phone','')
         if not 0<api_id<2**31 or not isinstance(api_hash,str) or not re.fullmatch(r'[0-9a-fA-F]{32}',api_hash):
             emit('error',code='api_invalid',message='请填写有效的 Telegram API ID 和 API Hash。',retryable=False);return
-        if not isinstance(phone,str):raise ValueError()
+        if not isinstance(phone,str):raise InputError()
         phone=phone.replace(' ','').replace('-','')
         if not re.fullmatch(r'\+[1-9][0-9]{6,14}',phone):
             emit('error',code='phone_invalid',message='手机号需包含国家区号，例如 +44…。',retryable=False);return
         parent=control.AGENT_STATE/'pending';control.private_dir(parent);scrub_expired(parent)
         ticket=secrets.token_hex(16);stage=parent/ticket;stage.mkdir(mode=0o700)
-        client=TelegramClient(str(stage/'telegram'),api_id,api_hash,use_ipv6=env.get('TG_USE_IPV6','0')=='1',flood_sleep_threshold=0,request_retries=0,connection_retries=1,auto_reconnect=False,device_model='Bark Notification Relay',system_version='Debian 12',app_version='1.0')
+        client=TelegramClient(str(stage/'telegram'),api_id,api_hash,use_ipv6=env.get('TG_USE_IPV6','0')=='1',flood_sleep_threshold=0,request_retries=3,raise_last_call_error=True,connection_retries=1,auto_reconnect=False,device_model='Bark Notification Relay',system_version='Debian 12',app_version='1.0')
         await asyncio.wait_for(client.connect(),20)
         sent=await asyncio.wait_for(client.send_code_request(phone),30)
         emit('code_required')
@@ -98,7 +106,7 @@ async def main():
     except asyncio.CancelledError:raise
     except asyncio.TimeoutError:emit('error',code='timeout',message='登录等待超时，请重新开始。',retryable=False)
     except errors.FloodWaitError as exc:emit('error',code='rate_limited',message='Telegram 暂时限制登录请求，请稍后再试。',retryable=False,retry_after=min(int(exc.seconds),86400))
-    except (ValueError,TypeError,KeyError):emit('error',code='request_invalid',message='登录请求格式不正确。',retryable=False)
+    except InputError:emit('error',code='request_invalid',message='登录请求格式不正确。',retryable=False)
     except errors.PhoneNumberInvalidError:emit('error',code='phone_invalid',message='Telegram 不接受这个手机号，请核对国家区号。',retryable=False)
     except Exception:emit('error',code='telegram_login_failed',message='Telegram 登录未完成，请稍后重试。',retryable=False)
     finally:

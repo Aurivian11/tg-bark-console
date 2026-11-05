@@ -196,6 +196,7 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 ```sh
 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-console/venv/bin/python -B tests_backend.py
 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -B tests_control.py
+PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -B tests_login_flow.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B tests_installer.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B tests_console_installer.py
 python3 install_console.py --host YOUR_PUBLIC_IP --check
