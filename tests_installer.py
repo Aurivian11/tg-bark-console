@@ -13,7 +13,7 @@ class InstallerTests(unittest.TestCase):
    with patch('sys.stdin',io.StringIO(json.dumps({'host':host,'install_id':'a'*32}))),patch('os.geteuid',return_value=0):
     with self.assertRaises(self.x.InstallError) as got:self.x.main()
     self.assertEqual(got.exception.code,'invalid_request')
- def simulate(self,host,bark_port=None):
+ def simulate(self,host,bark_port=None,tcp='',expect='--standalone',fail=None):
   x=self.x;cfg={'host':host,'install_id':'a'*32,**({'bark_port':bark_port} if bark_port else {})}
   with tempfile.TemporaryDirectory(prefix='installer-test-') as directory:
    root=Path(directory)
@@ -22,7 +22,7 @@ class InstallerTests(unittest.TestCase):
     return root/str(p).lstrip('/') if p.is_absolute() and not str(p).startswith(str(root)) else p
    path('/etc').mkdir();path('/etc/os-release').write_text('ID=debian\nVERSION_ID="12"\n')
    path('/run/lock').mkdir(parents=True);path('/var/log').mkdir(parents=True)
-   path('/proc/net').mkdir(parents=True);path('/proc/net/tcp').write_text('header\n');path('/proc/net/tcp6').write_text('header\n')
+   path('/proc/net').mkdir(parents=True);path('/proc/net/tcp').write_text('header\n'+tcp);path('/proc/net/tcp6').write_text('header\n')
    source=Path(__file__).parent/'bundle';calls=[];call_options=[]
    def run(argv,*a,**kw):
     calls.append(argv);call_options.append((argv,kw))
@@ -42,7 +42,12 @@ class InstallerTests(unittest.TestCase):
    x.STATE=path('/var/lib/tg-bark-installer/state.json');x.UNIT=path('/etc/systemd/system')
    stdout=io.StringIO()
    with patch.object(x,'Path',side_effect=path),patch.object(x,'run',side_effect=run),patch.object(x,'download',side_effect=download),patch.object(x,'account'),patch.object(x,'open_firewall',return_value=[]),patch.object(x,'find_python',return_value='/usr/bin/python3'),patch.object(x.platform,'machine',return_value='x86_64'),patch.object(x.os,'geteuid',return_value=0),patch.object(x.os,'chown'),patch.object(x.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=999,pw_gid=999)),patch.object(x.urllib.request,'urlopen',return_value=Health()),patch('builtins.open',side_effect=mapped_open),patch('sys.stdin',io.StringIO(json.dumps(cfg))),patch('sys.stdout',stdout):
-    x.main()
+    if fail:
+     with self.assertRaises(x.InstallError) as got:x.main()
+    else:x.main()
+   if fail:
+    self.assertEqual(got.exception.code,fail)
+    self.assertFalse(any('--issue' in c for c in calls));return
    events=[json.loads(l) for l in stdout.getvalue().splitlines()]
    self.assertEqual(events[-1]['event'],'complete')
    env=path('/etc/tg-bark-relay/relay.env').read_text()
@@ -61,9 +66,159 @@ class InstallerTests(unittest.TestCase):
    self.assertEqual(len(environment_steps),2)
    self.assertTrue(all(kw.get('umask')==0o022 for kw in environment_steps))
    self.assertEqual(path('/opt/tg-bark-relay/venv').stat().st_mode&0o777,0o755)
+   issue=[c for c in calls if '--issue' in c]
+   self.assertEqual(len(issue),1);self.assertIn(expect,issue[0])
+   self.assertEqual(json.loads(x.STATE.read_text())['cert_mode'],'alpn' if expect=='--alpn' else 'standalone')
  def test_ipv4_bootstrap(self):self.simulate('93.184.216.34')
  def test_ipv6_bootstrap(self):self.simulate('2606:4700:4700::1111')
  def test_explicit_bark_port(self):self.simulate('93.184.216.34',bark_port=24443)
+ def test_busy_port_80_falls_back_to_tls_alpn(self):
+  self.simulate('93.184.216.34',tcp=' 0: 00000000:0050 00000000:0000 0A\n',expect='--alpn')
+ def test_busy_80_and_443_without_shareable_server_stops(self):
+  tcp=' 0: 00000000:0050 00000000:0000 0A\n 1: 00000000:01BB 00000000:0000 0A\n'
+  self.simulate('93.184.216.34',tcp=tcp,fail='port_conflict')
+
+
+class CertificateSharingTests(unittest.TestCase):
+    def setUp(self):
+        import install_remote
+        self.x = install_remote
+
+    def test_mode_priority(self):
+        mode = self.x.certificate_mode
+        self.assertEqual(mode(set()), 'standalone')
+        self.assertEqual(mode({80}, 'caddy'), 'alpn')
+        self.assertEqual(mode({80}, 'caddy', bark_port=443), None)
+        self.assertEqual(mode({80, 443}, 'nginx'), 'nginx')
+        self.assertEqual(mode({80, 443}, 'apache2'), 'apache')
+        self.assertEqual(mode({80, 443}, 'httpd'), 'apache')
+        self.assertIsNone(mode({80, 443}, 'caddy'))
+        self.assertIn('caddy', self.x.certificate_problem('caddy'))
+
+    def test_issue_commands(self):
+        home = Path('/h')
+        cmd = lambda mode, host='203.0.113.9': self.x.issue_command(Path('/h/acme.sh'), home, host, mode)
+        self.assertIn('--standalone', cmd('standalone'))
+        self.assertEqual(cmd('alpn')[cmd('alpn').index('--alpn'):][:3], ['--alpn', '--tlsport', '443'])
+        self.assertIn('--listen-v6', cmd('alpn', '2001:db8::1'))
+        web = cmd('nginx')
+        self.assertEqual(web[web.index('--webroot') + 1], str(self.x.ACME_WEBROOT))
+        self.assertNotIn('--standalone', web)
+        self.assertIn('--webroot', cmd('apache'))
+
+    def test_nginx_config_parsing(self):
+        dump = ('# configuration file /etc/nginx/nginx.conf:\nhttp { include /etc/nginx/conf.d/*.conf; }\n'
+                '# configuration file /etc/nginx/conf.d/site.conf:\nserver { listen 80 default_server; listen [::]:80; server_name example.com; }\n'
+                'server { listen 10.0.0.5:80; listen 443 ssl; server_name _; }\n'
+                '# configuration file /etc/nginx/conf.d/tg-bark-acme.conf:\nserver { listen 80; server_name 203.0.113.9; }\n')
+        sections = self.x.nginx_sections(dump)
+        self.assertEqual(set(sections), {'/etc/nginx/nginx.conf', '/etc/nginx/conf.d/site.conf', '/etc/nginx/conf.d/tg-bark-acme.conf'})
+        self.assertEqual(self.x.nginx_port80_listens(sections['/etc/nginx/conf.d/site.conf']), ['80', '[::]:80', '10.0.0.5:80'])
+        self.assertEqual(self.x.nginx_port80_listens('server { listen 443 ssl; }'), ['80'])
+        self.assertEqual(self.x.nginx_port80_listens(self.x.nginx_sections('# configuration file /a:\n# listen 8080;\nserver {\n    listen 80; # listen 81;\n}\n')['/a']), ['80'])
+        self.assertEqual(self.x.probe_targets(['80', '[::]:80', '10.0.0.5:80']), ['127.0.0.1', '[::1]', '10.0.0.5'])
+        self.assertEqual(self.x.host_header('2001:db8::1'), '[2001:db8::1]')
+
+    def share(self, dump, check_rc=0, reachable=True):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name); (root / 'conf.d').mkdir()
+        conf = root / 'conf.d/tg-bark-acme.conf'
+        reloads = []
+        def fake_subprocess_run(args, **kw):
+            if args[:2] == ['nginx', '-t']:
+                return SimpleNamespace(returncode=check_rc, stdout='')
+            if args[:2] == ['nginx', '-s']:
+                reloads.append(args); return SimpleNamespace(returncode=0, stdout='')
+            return SimpleNamespace(returncode=0, stdout='')
+        dumps = iter([dump, dump + '\n# configuration file ' + str(conf) + ':\n'])
+        with patch.object(self.x, 'NGINX_ACME_CONF', conf), patch.object(self.x, 'ACME_WEBROOT', root / 'webroot'), \
+             patch.object(self.x, 'nginx_dump', side_effect=lambda: next(dumps)), \
+             patch.object(self.x, 'run', side_effect=lambda args, *a, **k: reloads.append(args) or ''), \
+             patch.object(self.x.subprocess, 'run', side_effect=fake_subprocess_run), \
+             patch.object(self.x.shutil, 'which', return_value=None), \
+             patch.object(self.x, 'webroot_reachable', return_value=reachable):
+            try:
+                self.x.share_nginx('203.0.113.9')
+                return conf, reloads, None
+            except self.x.InstallError as exc:
+                return conf, reloads, exc
+
+    def test_share_nginx_adds_dedicated_server_block(self):
+        dump = '# configuration file /etc/nginx/conf.d/site.conf:\nserver { listen 80 default_server; listen [::]:80; server_name _; }\n'
+        conf, reloads, error = self.share(dump)
+        self.assertIsNone(error)
+        text = conf.read_text()
+        self.assertIn('server_name 203.0.113.9;', text)
+        self.assertIn('    listen 80;\n    listen [::]:80;\n', text)
+        self.assertNotIn('default_server', text)
+        self.assertIn('location ^~ /.well-known/acme-challenge/', text)
+        self.assertIn(['nginx', '-s', 'reload'], reloads)
+
+    def test_port80_view_ignores_sites_on_other_ports(self):
+        text = ('server { listen 9443 ssl; server_name 203.0.113.9; location / { proxy_pass http://b; } }\n'
+                'server {\n  listen 80; listen [::]:80;\n  server_name example.com;\n  location /x { return 404; }\n}\n'
+                'server { server_name implicit.example; }\n'
+                'upstream b { server 127.0.0.1:9088; }\n')
+        listens, names = self.x.nginx_port80_view(text)
+        self.assertEqual(listens, ['80', '[::]:80'])
+        self.assertEqual(names, {'example.com', 'implicit.example'})
+        dump = '# configuration file /etc/nginx/conf.d/console.conf:\n' + text
+        conf, reloads, error = self.share(dump)
+        self.assertIsNone(error)
+
+    def share_apache(self, check_rc=0, reachable=True):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'conf-available').mkdir(); (root / 'conf-enabled').mkdir()
+        conf, enabled = root / 'conf-available/tg-bark-acme.conf', root / 'conf-enabled/tg-bark-acme.conf'
+        calls = []
+        fake = lambda args, **kw: calls.append(args) or SimpleNamespace(returncode=check_rc if 'configtest' in args else 0, stdout='')
+        with patch.object(self.x, 'apache_layout', return_value=(conf, enabled, 'apache2')), \
+             patch.object(self.x, 'ACME_WEBROOT', root / 'webroot'), \
+             patch.object(self.x, 'run', side_effect=lambda args, *a, **k: calls.append(args) or ''), \
+             patch.object(self.x.subprocess, 'run', side_effect=fake), \
+             patch.object(self.x.shutil, 'which', return_value=None), \
+             patch.object(self.x, 'webroot_reachable', return_value=reachable):
+            try:
+                self.x.share_apache('203.0.113.9'); error = None
+            except self.x.InstallError as exc:
+                error = exc
+        return conf, enabled, calls, error
+
+    def test_share_apache_adds_global_alias(self):
+        conf, enabled, calls, error = self.share_apache()
+        self.assertIsNone(error)
+        text = conf.read_text()
+        self.assertIn('Alias /.well-known/acme-challenge/ ' + str(self.x.ACME_WEBROOT), text.replace(str(Path(conf).parents[1] / 'webroot'), str(self.x.ACME_WEBROOT)))
+        self.assertIn('Require all granted', text)
+        self.assertIn('ProxyPass /.well-known/acme-challenge/ !', text)
+        self.assertTrue(enabled.is_symlink())
+        self.assertIn(['systemctl', 'reload', 'apache2'], calls)
+
+    def test_share_apache_rolls_back(self):
+        for kwargs in ({'check_rc': 1}, {'reachable': False}):
+            conf, enabled, calls, error = self.share_apache(**kwargs)
+            self.assertIsNotNone(error)
+            self.assertFalse(conf.exists())
+            self.assertFalse(enabled.is_symlink())
+
+    def test_share_nginx_refuses_existing_site_for_the_ip(self):
+        dump = '# configuration file /etc/nginx/conf.d/site.conf:\nserver { listen 80; server_name 203.0.113.9; }\n'
+        conf, reloads, error = self.share(dump)
+        self.assertEqual(error.code, 'webserver_share')
+        self.assertFalse(conf.exists())
+        self.assertEqual(reloads, [])
+
+    def test_share_nginx_rolls_back_on_bad_config_or_unreachable_webroot(self):
+        dump = '# configuration file /etc/nginx/conf.d/site.conf:\nserver { listen 80; server_name _; }\n'
+        conf, _, error = self.share(dump, check_rc=1)
+        self.assertEqual(error.code, 'webserver_config')
+        self.assertFalse(conf.exists())
+        conf, reloads, error = self.share(dump, reachable=False)
+        self.assertEqual(error.code, 'webserver_share')
+        self.assertFalse(conf.exists())
+        # Applied once, then reloaded again after the file was removed.
+        self.assertEqual(reloads.count(['nginx', '-s', 'reload']), 2)
 
 class PlatformTests(unittest.TestCase):
     def setUp(self):

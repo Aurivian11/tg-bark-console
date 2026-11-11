@@ -572,7 +572,7 @@ class ReviewFixTests(unittest.TestCase):
 
     def preflight(self, **fields):
         base = {'uid': '0', 'machine': 'x86_64', 'ID': 'debian', 'VERSION_ID': '12', 'systemd': 'systemd 252 (252)',
-                'free_kb': str(2 * 1024 * 1024), 'port_0050': 'free', 'existing': '0'}
+                'free_kb': str(2 * 1024 * 1024), 'port_0050': 'free', 'port_01BB': 'free', 'owner80': '', 'existing': '0'}
         base.update(fields)
         ssh = object.__new__(remote.SSH)
         with patch.object(remote.SSH, 'capture', return_value=''.join('%s=%s\n' % kv for kv in base.items())):
@@ -585,8 +585,11 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse(self.preflight(ID='centos', VERSION_ID='7')['os'])
         self.assertFalse(self.preflight(machine='armv7l')['architecture'])
         self.assertFalse(self.preflight(systemd='systemd 239 (239)')['systemd'])
-        self.assertFalse(self.preflight(port_0050='busy')['ports'])
-        self.assertNotIn('01BB', remote.PREFLIGHT)
+        self.assertTrue(self.preflight(port_0050='busy')['ports'])
+        self.assertTrue(self.preflight(port_0050='busy', port_01BB='busy', owner80='nginx')['ports'])
+        self.assertTrue(self.preflight(port_0050='busy', port_01BB='busy', owner80='httpd')['ports'])
+        self.assertFalse(self.preflight(port_0050='busy', port_01BB='busy', owner80='caddy')['ports'])
+        self.assertFalse(self.preflight(port_0050='busy', port_01BB='busy')['ports'])
 
     def test_installer_bark_address_format(self):
         for good in ('https://203.0.113.9:21345', 'https://203.0.113.9', 'https://[2001:db8::1]:21345'):

@@ -2,7 +2,7 @@
 import base64, hashlib, ipaddress, json, logging, re, shlex, socket, stat, time
 from pathlib import Path
 import paramiko
-from install_remote import BARK_ASSETS, MIN_SYSTEMD, SUPPORTED_TEXT, platform_support, systemd_version
+from install_remote import BARK_ASSETS, CERT_MODE_TEXT, MIN_SYSTEMD, SUPPORTED_TEXT, certificate_mode, certificate_problem, platform_support, systemd_version
 logging.getLogger('paramiko').setLevel(logging.CRITICAL)
 ROOT = Path(__file__).resolve().parent
 MAX_OUTPUT = 512 * 1024
@@ -63,9 +63,12 @@ printf 'machine='; uname -m
 awk -F= '/^(ID|VERSION_ID|ID_LIKE|PRETTY_NAME)=/ {gsub(/"/,"",$2);print $1 "=" $2}' /etc/os-release
 printf 'systemd='; systemctl --version 2>/dev/null | head -n 1
 printf 'free_kb='; df -Pk / | awk 'NR==2 {print $4}'
-for spec in 0050; do
+for spec in 0050 01BB; do
  if awk -v p="$spec" '$4=="0A" && $2 ~ (":" p "$") {found=1} END {exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then printf 'port_%s=busy\n' "$spec"; else printf 'port_%s=free\n' "$spec"; fi
 done
+owner=''
+if command -v ss >/dev/null 2>&1; then owner=$(ss -ltnpH 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1); fi
+printf 'owner80=%s\n' "$owner"
 if [ -e /opt/tg-bark-relay ] || [ -e /etc/tg-bark-relay ] || [ -e /etc/systemd/system/bark-server.service ] || [ -e /var/lib/bark-server ]; then printf 'existing=1\n'; else printf 'existing=0\n'; fi
 '''
 class SSH:
@@ -115,6 +118,12 @@ class SSH:
         except RemoteError: raise
         except Exception: raise RemoteError('ssh_disconnected') from None
         finally: ch.close()
+    @staticmethod
+    def certificate_check(f):
+        used={port for port,key in ((80,'port_0050'),(443,'port_01BB')) if f.get(key)!='free'}
+        owner=f.get('owner80','').strip()[:32]
+        mode=certificate_mode(used,owner)
+        return {'name':'ports','ok':mode is not None,'message':CERT_MODE_TEXT[mode] if mode else certificate_problem(owner)}
     def preflight(self):
         text=self.capture(PREFLIGHT,timeout=25)
         f=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
@@ -124,7 +133,7 @@ class SSH:
             {'name':'os','ok':system['ok'],'message':system['name']+('' if system['ok'] else '（支持：'+SUPPORTED_TEXT+'）')},
             {'name':'architecture','ok':f.get('machine') in BARK_ASSETS,'message':'x86_64 或 ARM64 架构'},
             {'name':'systemd','ok':systemd_version(f.get('systemd',''))>=MIN_SYSTEMD,'message':'systemd '+str(MIN_SYSTEMD)+' 或更高'},
-            {'name':'ports','ok':f.get('port_0050')=='free','message':'80 端口空闲（申请证书用；Bark 端口随机生成）'},
+            self.certificate_check(f),
             {'name':'existing','ok':f.get('existing')=='0','message':'没有已存在的 Bark / 转发服务'},
             {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=600*1024,'message':'至少 600 MB 可用磁盘'}]
     def control(self, action, payload):

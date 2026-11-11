@@ -158,6 +158,180 @@ def open_firewall(ports):
             used.append('ufw')
     return used
 
+ACME_WEBROOT=Path('/var/lib/tg-bark-acme-webroot')
+NGINX_ACME_CONF=Path('/etc/nginx/conf.d/tg-bark-acme.conf')
+APACHE_PROCESSES=('apache2','httpd')
+CERT_MODE_TEXT={
+ 'standalone':'80 端口空闲，直接用 80 端口申请证书',
+ 'alpn':'80 端口被占用，改用 443 端口（TLS-ALPN）申请证书',
+ 'nginx':'80 端口由 nginx 占用，将与它共享 80 端口申请证书',
+ 'apache':'80 端口由 Apache 占用，将与它共享 80 端口申请证书'}
+def certificate_mode(used,owner80='',bark_port=None):
+ """How to answer the ACME challenge without touching existing services:
+ a free port 80, else TLS-ALPN on a free 443, else share an nginx/Apache that holds 80."""
+ if 80 not in used:return 'standalone'
+ if 443 not in used and bark_port!=443:return 'alpn'
+ if owner80=='nginx':return 'nginx'
+ if owner80 in APACHE_PROCESSES:return 'apache'
+ return None
+def certificate_problem(owner80):
+ return '80 端口被 '+(owner80 or '其他程序')+' 占用、443 端口也被占用，且无法与它共享（只支持 nginx / Apache），无法自动申请证书；请空出 80 或 443 端口后重试。'
+def port_owner(port):
+ """Name of the process listening on TCP <port>; '' when nothing listens or it cannot be told."""
+ inodes=set()
+ for name in ('tcp','tcp6'):
+  try:rows=(Path('/proc/net')/name).read_text().splitlines()[1:]
+  except OSError:continue
+  for row in rows:
+   f=row.split()
+   if len(f)<10 or f[3]!='0A':continue
+   try:
+    if int(f[1].rsplit(':',1)[1],16)==port:inodes.add('socket:['+f[9]+']')
+   except (IndexError,ValueError):continue
+ if not inodes:return ''
+ for proc in Path('/proc').iterdir():
+  if not proc.name.isdigit():continue
+  try:
+   for fd in (proc/'fd').iterdir():
+    if os.readlink(fd) in inodes:return (proc/'comm').read_text().strip()
+  except OSError:continue
+ return ''
+def nginx_sections(dump):
+ """Split `nginx -T` output into {file: text}, comments removed."""
+ parts=re.split(r'^# configuration file (.+?):\s*$',dump,flags=re.M)
+ return {parts[i].strip():re.sub(r'#[^\n]*','',parts[i+1]) for i in range(1,len(parts)-1,2)}
+def nginx_directive(name,text):
+ # Directives may share a line with others ("server { listen 80; ... }").
+ return re.findall(r'(?:^|[\s;{}])'+name+r'\s+([^;{}]+);',text)
+def nginx_server_blocks(text):
+ """Top-level text of every `server { ... }` block (nested location blocks stripped)."""
+ blocks=[]
+ for m in re.finditer(r'(?:^|[\s;{}])server\s*\{',text):
+  depth=1;i=m.end();top=[];start=i
+  while i<len(text) and depth:
+   ch=text[i]
+   if ch=='{':
+    if depth==1:top.append(text[start:i])
+    depth+=1
+   elif ch=='}':
+    depth-=1
+    if depth==1:start=i+1
+    elif depth==0:top.append(text[start:i])
+   i+=1
+  blocks.append(''.join(top))
+ return blocks
+def listens_on_80(block):
+ specs=[s.split()[0] for s in nginx_directive('listen',block)]
+ return not specs or any(a=='80' or a.endswith(':80') for a in specs)
+def nginx_port80_view(text):
+ """(listen addresses, server names) of the server blocks that answer on port 80."""
+ listens,names=[],set()
+ for block in nginx_server_blocks(text):
+  if not listens_on_80(block):continue
+  for addr in (s.split()[0] for s in nginx_directive('listen',block)):
+   if (addr=='80' or addr.endswith(':80')) and addr not in listens:listens.append(addr)
+  names.update(n for line in nginx_directive('server_name',block) for n in line.split())
+ return listens or ['80'],names
+def nginx_port80_listens(text):
+ found=[]
+ for spec in nginx_directive('listen',text):
+  addr=spec.split()[0]
+  if (addr=='80' or addr.endswith(':80')) and addr not in found:found.append(addr)
+ return found or ['80']
+def host_header(host):return '['+host+']' if ':' in host else host
+def probe_targets(listens):
+ targets=[]
+ for addr in listens:
+  if addr=='80' or addr.startswith('*:') or addr.startswith('0.0.0.0:'):t='127.0.0.1'
+  elif addr.startswith('[::]:'):t='[::1]'
+  else:t=addr.rsplit(':',1)[0]
+  if t not in targets:targets.append(t)
+ return targets
+def webroot_reachable(host,targets):
+ """Ask the web server on port 80 for a token file, exactly as the ACME server will."""
+ token=secrets.token_hex(16);challenge=ACME_WEBROOT/'.well-known'/'acme-challenge'
+ for d in (ACME_WEBROOT/'.well-known',challenge):d.mkdir(exist_ok=True);d.chmod(0o755)
+ probe=challenge/token;probe.write_text(token);probe.chmod(0o644)
+ try:
+  for target in targets:
+   for _ in range(3):
+    try:
+     req=urllib.request.Request('http://'+target+'/.well-known/acme-challenge/'+token,headers={'Host':host_header(host)})
+     with urllib.request.urlopen(req,timeout=5) as resp:
+      if resp.read(256).decode('ascii','replace').strip()==token:return True
+    except Exception:time.sleep(1)
+  return False
+ finally:probe.unlink(missing_ok=True)
+def prepare_webroot():
+ ACME_WEBROOT.mkdir(parents=True,exist_ok=True);ACME_WEBROOT.chmod(0o755)
+ # SELinux (RHEL family): let the web server read the challenge directory.
+ if shutil.which('getenforce') and shutil.which('chcon'):
+  try:
+   if subprocess.run(['getenforce'],stdout=subprocess.PIPE,text=True,timeout=10).stdout.strip()=='Enforcing':
+    subprocess.run(['chcon','-R','-t','httpd_sys_content_t',str(ACME_WEBROOT)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+  except (OSError,subprocess.TimeoutExpired):pass
+def install_share_conf(path,text,check,reload_cmd,host,targets,label):
+ """Add one config file to the running web server; any failure restores the previous state."""
+ previous=path.read_bytes() if path.exists() else None
+ atomic(path,text,0o644)
+ try:
+  if subprocess.run(check,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60).returncode!=0:
+   raise InstallError('webserver_config',label+' 配置检查未通过，已撤销改动，未影响现有网站。')
+  run(reload_cmd,60)
+  if not webroot_reachable(host,targets):
+   raise InstallError('webserver_share',label+' 未能提供证书验证文件（可能被已有站点规则拦截），已撤销改动。')
+ except Exception:
+  if previous is None:path.unlink(missing_ok=True)
+  else:atomic(path,previous.decode(),0o644)
+  subprocess.run(reload_cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+  raise
+def nginx_dump():
+ # Not routed through run(): the full nginx config of other sites must not land in our log.
+ try:r=subprocess.run(['nginx','-T'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=60)
+ except (OSError,subprocess.TimeoutExpired):r=None
+ if r is None or r.returncode!=0:raise InstallError('webserver_config','无法读取现有 nginx 配置（nginx -T 失败），未做任何修改。')
+ return r.stdout
+def share_nginx(host):
+ """Serve ACME http-01 challenges for <host> through the nginx that already owns port 80."""
+ if not NGINX_ACME_CONF.parent.is_dir():raise InstallError('webserver_share','现有 nginx 没有 /etc/nginx/conf.d 目录，无法共享 80 端口。')
+ dump=nginx_dump()
+ others='\n'.join(t for f,t in nginx_sections(dump).items() if f!=str(NGINX_ACME_CONF))
+ listens,names=nginx_port80_view(others)
+ if host in names or host_header(host) in names:
+  raise InstallError('webserver_share','现有 nginx 已有 server_name 为 '+host+' 的站点，无法自动共享；请在该站点 80 端口中加入 location /.well-known/acme-challenge/ { root '+str(ACME_WEBROOT)+'; } 后重试。')
+ prepare_webroot()
+ text=('# Written by tg-bark-console: lets this nginx answer ACME http-01 challenges for\n# the Bark IP certificate. Certificate renewal stops working if it is removed.\nserver {\n'
+       +''.join('    listen '+a+';\n' for a in listens)
+       +'    server_name '+host_header(host)+';\n    location ^~ /.well-known/acme-challenge/ {\n        root '+str(ACME_WEBROOT)+';\n        default_type text/plain;\n    }\n    location / {\n        return 404;\n    }\n}\n')
+ install_share_conf(NGINX_ACME_CONF,text,['nginx','-t'],['nginx','-s','reload'],host,probe_targets(listens),'nginx')
+ if str(NGINX_ACME_CONF) not in nginx_dump():
+  NGINX_ACME_CONF.unlink(missing_ok=True);subprocess.run(['nginx','-s','reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+  raise InstallError('webserver_share','现有 nginx 没有加载 /etc/nginx/conf.d，无法共享 80 端口。')
+def apache_layout():
+ if Path('/etc/apache2/conf-available').is_dir():
+  return Path('/etc/apache2/conf-available/tg-bark-acme.conf'),Path('/etc/apache2/conf-enabled/tg-bark-acme.conf'),'apache2'
+ if Path('/etc/httpd/conf.d').is_dir():
+  return Path('/etc/httpd/conf.d/tg-bark-acme.conf'),None,'httpd'
+ raise InstallError('webserver_share','没有找到 Apache 配置目录，无法共享 80 端口。')
+def share_apache(host):
+ """Global Alias so every Apache virtual host on port 80 can answer the challenge."""
+ conf,enabled,service=apache_layout();prepare_webroot()
+ challenge=str(ACME_WEBROOT)+'/.well-known/acme-challenge/'
+ text=('# Written by tg-bark-console: lets this Apache answer ACME http-01 challenges for\n# the Bark IP certificate. Certificate renewal stops working if it is removed.\n'
+       '<IfModule mod_proxy.c>\n    ProxyPass /.well-known/acme-challenge/ !\n</IfModule>\n'
+       'Alias /.well-known/acme-challenge/ '+challenge+'\n<Directory "'+challenge+'">\n    Options None\n    AllowOverride None\n    Require all granted\n    ForceType text/plain\n</Directory>\n')
+ if enabled is not None and not enabled.exists():enabled.symlink_to('../conf-available/tg-bark-acme.conf')
+ checker='apache2ctl' if shutil.which('apache2ctl') else 'apachectl'
+ try:install_share_conf(conf,text,[checker,'configtest'],['systemctl','reload',service],host,['127.0.0.1'],'Apache')
+ except Exception:
+  if enabled is not None and enabled.is_symlink() and not conf.exists():enabled.unlink()
+  raise
+def issue_command(acme,home,host,mode):
+ cmd=[str(acme),'--issue','--home',str(home),'--server','letsencrypt']
+ if mode in ('nginx','apache'):cmd+=['--webroot',str(ACME_WEBROOT)]
+ elif mode=='alpn':cmd+=['--alpn','--tlsport','443','--listen-v6' if ':' in host else '--listen-v4']
+ else:cmd+=['--standalone','--listen-v6' if ':' in host else '--listen-v4']
+ return cmd+['--certificate-profile','shortlived','--days','3','--keylength','ec-256','-d',host]
 def listening_ports():
  ports=set()
  for name in ('tcp','tcp6'):
@@ -212,11 +386,13 @@ def main():
   if shutil.disk_usage('/').free<600*1024*1024:raise InstallError('disk_space','目标可用磁盘不足 600 MB。')
   used=listening_ports()
   bark_port=choose_bark_port(requested_port,prior if ours else {},used)
+  owner80=port_owner(80) if 80 in used else ''
+  cert_mode=certificate_mode(used,owner80,bark_port)
   if not ours:
-   if 80 in used:raise InstallError('port_conflict','目标 80 端口被占用（申请证书需要），未修改现有业务。')
+   if cert_mode is None:raise InstallError('port_conflict',certificate_problem(owner80)+'未修改现有业务。')
    if bark_port in used:raise InstallError('port_conflict','所选 Bark 端口 '+str(bark_port)+' 已被占用，未修改现有业务。')
   STATE.parent.mkdir(parents=True,exist_ok=True);STATE.parent.chmod(0o700)
-  def mark(phase):atomic(STATE,json.dumps({'install_id':install_id,'host':host,'phase':phase,'bark_port':bark_port,'updated':time.time()}))
+  def mark(phase):atomic(STATE,json.dumps({'install_id':install_id,'host':host,'phase':phase,'bark_port':bark_port,'cert_mode':cert_mode,'updated':time.time()}))
   UNIT.mkdir(parents=True,exist_ok=True)
   mark('installing');step('system','检查通过（'+system['name']+'），准备系统依赖。')
   install_packages(system['family'])
@@ -291,19 +467,22 @@ def main():
  [Install]
  WantedBy=multi-user.target
  '''.replace('__BARK_PORT__',str(bark_port)),0o644)
-  firewalls=open_firewall([80,bark_port])
-  if firewalls:step('firewall','已在本机 '+' / '.join(firewalls)+' 放行 TCP 80 和 '+str(bark_port)+'。')
-  step('certificate','为目标 IP 申请 HTTPS 证书，验证需要公网 80 端口可达。')
+  cert_mode=cert_mode or 'standalone';cert_port=443 if cert_mode=='alpn' else 80
+  firewalls=open_firewall([cert_port,bark_port])
+  if firewalls:step('firewall','已在本机 '+' / '.join(firewalls)+' 放行 TCP '+str(cert_port)+' 和 '+str(bark_port)+'。')
+  step('certificate',CERT_MODE_TEXT[cert_mode]+'；验证需要公网 '+str(cert_port)+' 端口可达。')
   home=Path('/var/lib/tg-bark-acme');home.mkdir(exist_ok=True);home.chmod(0o700);acme=home/'acme.sh'
   if not acme.exists() or hashlib.sha256(acme.read_bytes()).hexdigest()!=ACME_SHA:
    download('https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.6/acme.sh',acme,ACME_SHA)
   cert=Path('/etc/bark/tls/fullchain.pem')
   valid=cert.exists() and subprocess.run(['openssl','x509','-in',str(cert),'-checkend','172800','-noout'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+  if cert_mode=='nginx':share_nginx(host)
+  elif cert_mode=='apache':share_apache(host)
   if not valid:
-   run([str(acme),'--issue','--home',str(home),'--server','letsencrypt','--standalone','--certificate-profile','shortlived','--days','3','--keylength','ec-256','-d',host,'--listen-v6' if ':' in host else '--listen-v4'],300,ok=(0,2))
+   run(issue_command(acme,home,host,cert_mode),300,ok=(0,2))
    run([str(acme),'--install-cert','--home',str(home),'-d',host,'--ecc','--key-file','/etc/bark/tls/key.pem','--fullchain-file','/etc/bark/tls/fullchain.pem','--reloadcmd','systemctl try-restart bark-server.service'],120)
   for p in (cert,Path('/etc/bark/tls/key.pem')):
-   if not p.exists():raise InstallError('certificate_failed','证书未准备好，请检查公网 80 端口是否可达后重试。')
+   if not p.exists():raise InstallError('certificate_failed','证书未准备好，请检查公网 '+str(cert_port)+' 端口是否可达后重试。')
    p.chmod(0o600)
   atomic(UNIT/'bark-cert-renew.service','''[Unit]
  Description=Renew Bark IP certificate

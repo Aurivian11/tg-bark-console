@@ -204,7 +204,9 @@ def check(host,port,backend):
     add('backend_port',backend_free,'内部端口 '+str(backend)+' 必须空闲，或属于本控制台。')
     console_free=port not in ports or (has_console_port(port) and nginx_pid>0 and nginx_pid in ports[port])
     add('https_port',console_free,'网页 HTTPS 端口 '+str(port)+' 必须空闲，或属于本控制台。')
-    if not present and not resume:add('bark_ports',80 not in ports,'全新安装需要 80 端口空闲且公网可访问（申请证书）；Bark 端口随机生成。')
+    if not present and not resume:
+        owner=base.port_owner(80) if 80 in ports else '';mode=base.certificate_mode(set(ports),owner)
+        add('bark_ports',mode is not None,base.CERT_MODE_TEXT[mode]+'（Bark 端口随机生成）' if mode else base.certificate_problem(owner))
     return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'port':port,'backend_port':backend,'family':system['family'],'system':system['name'],'relay_present':present,'resume_bootstrap':resume,'checks':checks}
 def copy_sources():
     DEST.mkdir(parents=True,exist_ok=True);DEST.chmod(0o755)
@@ -316,7 +318,10 @@ def perform(host,port,backend,report,bark_port=None):
     print('安装完成：'+url,flush=True)
     bark=re.search(r'^BARK_URL="?([^"\n]+)"?$',Path('/etc/tg-bark-relay/relay.env').read_text(),re.M) if Path('/etc/tg-bark-relay/relay.env').is_file() else None
     if bark:print('Bark 服务器地址：'+bark.group(1),flush=True)
-    print('端口为随机生成或沿用原安装。请在云服务商安全组放行：网页 TCP '+str(port)+'、上面 Bark 地址中的端口，以及证书续期用的 TCP 80。',flush=True)
+    try:cert_mode=json.loads(base.STATE.read_text()).get('cert_mode') if base.STATE.exists() else None
+    except (OSError,ValueError,AttributeError):cert_mode=None
+    cert_port=443 if cert_mode=='alpn' else 80
+    print('端口为随机生成或沿用原安装。请在云服务商安全组放行：网页 TCP '+str(port)+'、上面 Bark 地址中的端口，以及证书续期用的 TCP '+str(cert_port)+'。',flush=True)
     print('现有 Telegram 会话和规则未覆盖。新服务器请在网页继续登录 Telegram 并绑定 Bark。',flush=True)
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
