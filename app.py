@@ -90,6 +90,7 @@ ERROR_TEXT.update(
         "service_timeout": "服务操作超时，请查看状态后重试。",
     }
 )
+ERROR_TEXT.update({"installation_failed": "安装未完成，请查看上方进度中的原因后，可在同一任务重试。"})
 ERROR_TEXT.update({"fingerprint_required": "请先获取并核对服务器指纹，再输入密码连接。"})
 ERROR_TEXT.update(
     {
@@ -206,6 +207,7 @@ class Job:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: object = None
     bark_url: object = None
+    console: object = None
 
     def expired(self):
         now = time.monotonic()
@@ -223,6 +225,7 @@ class Job:
             "phase": self.phase,
             "fingerprint": self.fingerprint,
             "bark_url": self.bark_url,
+            "console": self.console if self.phase in ("ready", "configured") else None,
             "checks": self.checks,
             "progress": list(self.progress[-100:]),
             "error": self.error,
@@ -966,6 +969,12 @@ async def install_job(j):
             installed = await asyncio.to_thread(j.ssh.install, j.id, progress)
             if isinstance(installed, dict) and isinstance(installed.get("bark_url"), str):
                 j.bark_url = installed["bark_url"]
+            if isinstance(installed, dict) and installed.get("console_url"):
+                # The new server's own console: the user finishes Telegram and Bark setup there.
+                j.console = {
+                    "url": installed["console_url"],
+                    "admin_password": installed.get("admin_password"),
+                }
             result = await asyncio.to_thread(j.ssh.control, "status", {})
             if not result.get("ok"):
                 raise RemoteError("installation_failed")

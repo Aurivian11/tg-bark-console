@@ -248,6 +248,11 @@ def nginx_text(port,backend=LEGACY_BACKEND_PORT):
     if 'listen 9443 ssl http2;' not in text or upstream not in text:raise InstallError('nginx 模板格式不匹配。')
     text=text.replace(upstream,'proxy_pass http://127.0.0.1:'+str(backend)+';')
     return text.replace('listen 9443 ssl http2;',f'listen {port} ssl http2;\n    listen [::]:{port} ssl http2;',1)
+JSON_OUTPUT=False
+def say(message,flush=True):
+    """Human-readable progress, or one JSON event per line for the deployment wizard."""
+    if JSON_OUTPUT:print(json.dumps({'event':'progress','step':'console','message':message},ensure_ascii=False),flush=True)
+    else:print(message,flush=True)
 def perform(host,port,backend,report,bark_port=None):
     os.umask(0o077)
     saved=read_state();copy_sources();family=report['family']
@@ -255,11 +260,11 @@ def perform(host,port,backend,report,bark_port=None):
         ident=saved.get('bootstrap_install_id') or secrets.token_hex(16)
         saved.update(host=host,bootstrap_install_id=ident,bootstrap_done=False)
         INSTALL_STATE.parent.mkdir(parents=True,exist_ok=True);INSTALL_STATE.parent.chmod(0o700);atomic(INSTALL_STATE,json.dumps(saved)+'\n')
-        print('正在安装 Bark 和通知服务基础环境……',flush=True)
+        say('正在安装 Bark 和通知服务基础环境……',flush=True)
         p=subprocess.run([sys.executable,'-u','-B',str(DEST/'install_remote.py')],input=json.dumps({'host':host,'install_id':ident,**({'bark_port':bark_port} if bark_port else {})})+'\n',text=True,env={**os.environ,'PYTHONDONTWRITEBYTECODE':'1'})
         if p.returncode:raise InstallError('基础安装尚未完成，可使用相同命令重试；未自动启动 Telegram 转发。')
         saved['bootstrap_done']=True;atomic(INSTALL_STATE,json.dumps(saved)+'\n')
-    print('正在安装独立网页环境……',flush=True)
+    say('正在安装独立网页环境……',flush=True)
     had_nginx=shutil.which('nginx') is not None
     if family=='apt':
         command(['apt-get','update'],timeout=300)
@@ -282,8 +287,10 @@ def perform(host,port,backend,report,bark_port=None):
         atomic(Path('/usr/local/sbin')/name,wrapper,0o755)
     CONFIG.mkdir(parents=True,exist_ok=True);CONFIG.chmod(0o700)
     password=create_admin()
-    if password:print('初始管理密码（仅显示一次，请立即保存）：'+password,flush=True)
-    else:print('已保留原管理密码。',flush=True)
+    # In JSON mode the password only travels in the final result event, never as progress text.
+    if password:
+        if not JSON_OUTPUT:say('初始管理密码（仅显示一次，请立即保存）：'+password,flush=True)
+    else:say('已保留原管理密码。',flush=True)
     atomic(CONFIG/'console.env','CONSOLE_ORIGIN='+origin(host,port)+'\nCONSOLE_AGENT_SOCKET=/run/tg-bark-console-ipc/control.sock\n')
     for name in UNITS:atomic(SYSTEMD/name,unit_text(name,backend),0o644)
     atomic('/usr/local/sbin/tg-bark-console-cert-refresh',(DEST/'deploy/tg-bark-console-cert-refresh').read_bytes(),0o755)
@@ -291,7 +298,7 @@ def perform(host,port,backend,report,bark_port=None):
     atomic(NGINX_CONFIG,nginx_text(port,backend),0o644)
     allow_nginx_port(port,family)
     firewalls=base.open_firewall([port])
-    if firewalls:print('已在本机 '+' / '.join(firewalls)+' 放行 TCP '+str(port)+'。',flush=True)
+    if firewalls:say('已在本机 '+' / '.join(firewalls)+' 放行 TCP '+str(port)+'。',flush=True)
     try:command(['nginx','-t'])
     except InstallError:
         if previous is None:NGINX_CONFIG.unlink(missing_ok=True)
@@ -315,35 +322,42 @@ def perform(host,port,backend,report,bark_port=None):
         if healthy:break
     if not healthy:raise InstallError('网页服务已安装，但公网 HTTPS 检查未通过。请检查所选端口、安全组、IPv6路由和证书；不会因此重启原 Telegram 转发。')
     saved.update(host=host,console_port=port,backend_port=backend,installed_at=int(time.time()));atomic(INSTALL_STATE,json.dumps(saved)+'\n')
-    print('安装完成：'+url,flush=True)
+    say('安装完成：'+url,flush=True)
     bark=re.search(r'^BARK_URL="?([^"\n]+)"?$',Path('/etc/tg-bark-relay/relay.env').read_text(),re.M) if Path('/etc/tg-bark-relay/relay.env').is_file() else None
-    if bark:print('Bark 服务器地址：'+bark.group(1),flush=True)
+    if bark:say('Bark 服务器地址：'+bark.group(1),flush=True)
     try:cert_mode=json.loads(base.STATE.read_text()).get('cert_mode') if base.STATE.exists() else None
     except (OSError,ValueError,AttributeError):cert_mode=None
     cert_port=443 if cert_mode=='alpn' else 80
-    print('端口为随机生成或沿用原安装。请在云服务商安全组放行：网页 TCP '+str(port)+'、上面 Bark 地址中的端口，以及证书续期用的 TCP '+str(cert_port)+'。',flush=True)
-    print('现有 Telegram 会话和规则未覆盖。新服务器请在网页继续登录 Telegram 并绑定 Bark。',flush=True)
+    say('端口为随机生成或沿用原安装。请在云服务商安全组放行：网页 TCP '+str(port)+'、上面 Bark 地址中的端口，以及证书续期用的 TCP '+str(cert_port)+'。',flush=True)
+    say('现有 Telegram 会话和规则未覆盖。新服务器请在网页继续登录 Telegram 并绑定 Bark。',flush=True)
+    return {'url':url,'password':password,'bark_url':bark.group(1) if bark else None,'console_port':port,'cert_port':cert_port}
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host',required=True,type=validate_host,help='证书对应的公网 IP，IPv6 不加方括号')
     parser.add_argument('--port',type=int,default=None,help='网页 HTTPS 端口；不指定时沿用已安装的端口，全新安装则随机生成')
     parser.add_argument('--bark-port',type=int,default=None,help='Bark HTTPS 端口，仅全新安装时生效；不指定则随机生成')
     parser.add_argument('--check',action='store_true',help='仅预检，不安装、不写配置、不重启任何服务')
+    parser.add_argument('--result-json',action='store_true',help='每行输出一个 JSON 事件（供部署向导使用），最后一行包含控制台地址和初始密码')
     args=parser.parse_args(argv)
+    global JSON_OUTPUT
+    JSON_OUTPUT=args.result_json
     if args.port is not None and not 1024<=args.port<=65535:parser.error('网页端口必须在 1024–65535。')
     if args.bark_port is not None and (not 1<=args.bark_port<=65535 or args.bark_port==80):parser.error('Bark 端口必须在 1–65535，且不能是证书验证用的 80。')
     try:
         port,backend=resolve_ports(args.port,read_state(),set(listeners()))
         if port==backend or args.bark_port in (port,backend):parser.error('网页端口、内部端口和 Bark 端口不能相同。')
         report=check(args.host,port,backend)
-        print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
+        if JSON_OUTPUT:print(json.dumps({'event':'console_preflight','ok':report['ok'],'checks':report['checks']},ensure_ascii=False),flush=True)
+        else:print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
         if not report['ok']:return 1
         if args.check:return 0
         with open('/run/lock/tg-bark-console-installer.lock','a') as lock:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise InstallError('另一个控制台安装任务正在运行。')
-            perform(args.host,port,backend,report,args.bark_port)
+            result=perform(args.host,port,backend,report,args.bark_port)
+        if JSON_OUTPUT:print(json.dumps({'event':'console_ready',**(result or {})},ensure_ascii=False),flush=True)
         return 0
     except InstallError as exc:
+        if JSON_OUTPUT:print(json.dumps({'event':'error','message':str(exc)[:300]},ensure_ascii=False),flush=True)
         print('安装未完成：'+str(exc),file=sys.stderr);return 1
 if __name__=='__main__':raise SystemExit(main())

@@ -150,4 +150,42 @@ class FreshInstallPermissionTests(unittest.TestCase):
     return root/value.removeprefix('/proc').lstrip('/') if value=='/proc' or value.startswith('/proc/') else Path(value)
    with patch.object(m,'Path',side_effect=mapped),patch.object(m,'command',side_effect=AssertionError('must not execute ss')):
     self.assertEqual(m.listeners(),{9088:{123},9443:set()})
+class ResultJsonTests(unittest.TestCase):
+    def run_main(self, report, perform_result=None, perform_error=None):
+        out = io.StringIO()
+        perform = patch.object(m, 'perform', return_value=perform_result, side_effect=perform_error)
+        with patch.object(m, 'check', return_value=report), perform, \
+             patch.object(m, 'resolve_ports', return_value=(21000, 22000)), patch.object(m, 'listeners', return_value={}), \
+             patch.object(m, 'read_state', return_value={}), patch('builtins.open', unittest.mock.mock_open()), \
+             patch.object(m.fcntl, 'flock'), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = m.main(['--host', '8.8.8.8', '--result-json'])
+        m.JSON_OUTPUT = False
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_success_ends_with_console_ready(self):
+        result = {'url': 'https://8.8.8.8:21000', 'password': 'p' * 32, 'bark_url': 'https://8.8.8.8:24443'}
+        code, events = self.run_main({'ok': True, 'checks': [{'name': 'root', 'ok': True}]}, result)
+        self.assertEqual(code, 0)
+        self.assertEqual(events[0]['event'], 'console_preflight')
+        self.assertEqual(events[-1], {'event': 'console_ready', **result})
+
+    def test_failures_are_json_events(self):
+        code, events = self.run_main({'ok': False, 'checks': [{'name': 'ports', 'ok': False, 'message': 'x'}]})
+        self.assertEqual((code, events[-1]['event'], events[-1]['ok']), (1, 'console_preflight', False))
+        code, events = self.run_main({'ok': True, 'checks': []}, perform_error=m.InstallError('nginx 校验失败'))
+        self.assertEqual((code, events[-1]), (1, {'event': 'error', 'message': 'nginx 校验失败'}))
+
+    def test_say_never_leaks_the_password_in_json_mode(self):
+        out = io.StringIO()
+        m.JSON_OUTPUT = True
+        try:
+            with contextlib.redirect_stdout(out):
+                m.say('正在安装独立网页环境……')
+        finally:
+            m.JSON_OUTPUT = False
+        self.assertEqual(json.loads(out.getvalue()), {'event': 'progress', 'step': 'console', 'message': '正在安装独立网页环境……'})
+        source = open(m.__file__).read()
+        self.assertIn("if not JSON_OUTPUT:say('初始管理密码", source)
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

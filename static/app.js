@@ -151,7 +151,7 @@ function bindTelegram(scope) {
 }
 function setStep(step) {
  state.step=step;$$('.stepper li').forEach(item=>{const n=Number(item.dataset.step);item.classList.toggle('current',n===step);item.classList.toggle('done',n<step);});
- ['connect','install','telegram','bind','done'].forEach((name,index)=>{$('#deploy-'+name).hidden=index+1!==step;});
+ ['connect','install','done'].forEach((name,index)=>{$('#deploy-'+name).hidden=index+1!==step;});
 }
 function restoreDeployment(jobs) {
  if(!Array.isArray(jobs)||!jobs.length||state.job)return;
@@ -159,11 +159,7 @@ function restoreDeployment(jobs) {
  state.step=1;state.job=job;$('#connect-form').elements.host.value=job.host||'';$('#connect-form').elements.port.value=job.port||22;renderJob(job);
  if(job.phase==='preflight')setStep(1);
  if(job.phase==='installing'){setStep(2);pollJob();}
- if(job.phase==='ready'){
-  fillSettings('remote',{...defaults,bark_url:jobBark(job)});text('new-bark-url',jobBark(job));setStep(3);
-  if(job.telegram&&['code_required','password_required','authorized'].includes(job.telegram.event))telegramEvent('remote',job.telegram);
- }
- if(job.phase==='configured')completeDeployment();
+ if(job.phase==='ready'||job.phase==='configured')completeDeployment();
  route('deploy');globalMessage('已恢复上一项部署进度。未保存到浏览器的输入需要重新填写。','success');
 }
 function jobBark(job) {return job&&job.bark_url?job.bark_url:barkAddress(job&&job.host);}
@@ -175,7 +171,7 @@ function renderJob(job) {
  const progress=$('#progress-list');progress.replaceChildren();(job.progress||[]).forEach(item=>{const li=document.createElement('li');li.textContent=item.message||item.step||'正在处理';progress.append(li);});
  if(job.progress?.length)text('install-current',job.progress[job.progress.length-1].message||'正在安装…');
  if(job.phase==='installing'){$('#progress-fill').className='running';$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');if(state.step<2)setStep(2);}
- if(job.phase==='ready'){$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3){fillSettings('remote',{...defaults,bark_url:jobBark(job)});text('new-bark-url',jobBark(job));setStep(3);}}
+ if(job.phase==='ready'){$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3)completeDeployment();}
  if(job.phase==='error'||job.phase==='expired'){clearTimeout(state.poll);message('install-message',job.error?.message||'安装任务已结束，请检查连接后重试。');$('#retry-install-button').hidden=job.phase!=='error';$('#retry-connect-button').hidden=false;if(state.step<2)setStep(2);$('#progress-fill').className='failed';}
 }
 async function pollJob() {
@@ -184,15 +180,20 @@ async function pollJob() {
  catch(err){message('install-message',err.message);if(state.authenticated)state.poll=setTimeout(pollJob,6000);}
 }
 function completeDeployment() {
- setStep(5);text('done-host',state.job.host);const address=jobBark(state.job);const a=$('#done-url');a.textContent=address;a.href=address;message('done-message','转发已启用。点击测试按钮确认手机能够接收。','success');state.remoteTicket=null;
+ const job=state.job||{},c=job.console||{};setStep(3);text('done-host',job.host);
+ const link=$('#done-console'),open=$('#open-console-button');link.textContent=c.url||'—';
+ if(c.url){link.href=c.url;open.href=c.url;}else{link.removeAttribute('href');open.removeAttribute('href');}
+ open.hidden=!c.url;text('done-password',c.admin_password||'沿用该服务器原有的管理密码');
+ $('#copy-password-button').hidden=!c.admin_password;$('#done-password-note').hidden=!c.admin_password;
+ text('done-url',jobBark(job));message('done-message',c.url?'':'安装已完成，但没有拿到新控制台地址，请在目标服务器查看 /var/log/tg-bark-installer.log。');
 }
 async function testNotification(scope,button) {
  await busy(button,async()=>{const id=scope==='local'?null:'done-message';try{const result=await api((scope==='local'?'/api/local':telegramBase('remote'))+'/test',{body:{}});const notice=result.skipped==='quiet_hours'?'当前处于安静时段，测试通知已跳过。':result.accepted?'测试通知已提交，请查看手机是否收到。':'测试请求已完成，请查看手机。';if(id)message(id,notice,'success');else toast(notice);}catch(err){if(id)message(id,err.message);else globalMessage(err.message);}});
 }
 function resetDeployment() {
- clearTimeout(state.poll);state.job=null;state.remoteTicket=null;state.step=1;resetProbe();resetTelegram('remote');$('#connect-form').elements.password.value='';$('#preflight-result').hidden=true;$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;$('#progress-list').replaceChildren();$('#progress-fill').className='';['connect-message','preflight-message','install-message','remote-settings-message','done-message'].forEach(id=>message(id,''));setStep(1);
+ clearTimeout(state.poll);state.job=null;state.remoteTicket=null;state.step=1;resetProbe();$('#connect-form').elements.password.value='';$('#preflight-result').hidden=true;$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;$('#progress-list').replaceChildren();$('#progress-fill').className='';['connect-message','preflight-message','install-message','done-message'].forEach(id=>message(id,''));setStep(1);
 }
-['local','remote'].forEach(scope=>{$('#'+scope+'-settings-fields').innerHTML=settingsMarkup(scope);$('#'+scope+'-telegram').innerHTML=telegramMarkup(scope);fillSettings(scope,defaults);bindTelegram(scope);});
+['local'].forEach(scope=>{$('#'+scope+'-settings-fields').innerHTML=settingsMarkup(scope);$('#'+scope+'-telegram').innerHTML=telegramMarkup(scope);fillSettings(scope,defaults);bindTelegram(scope);});
 document.addEventListener('click',event=>{const nav=event.target.closest('[data-view]');if(nav){event.preventDefault();route(nav.dataset.view);}const quiet=event.target.closest('[data-quiet-add]');if(quiet)addQuiet(quiet.dataset.quietAdd);const restart=event.target.closest('[data-tg-restart]');if(restart)resetTelegram(restart.dataset.tgRestart);});
 window.addEventListener('hashchange',()=>{if(state.authenticated)route(location.hash.slice(1));});
 $('#login-form').addEventListener('submit',event=>{event.preventDefault();const f=event.currentTarget;busy($('button[type="submit"]',f),async()=>{message('login-error','');const password=f.elements.password.value;f.elements.password.value='';try{const result=await api('/api/login',{body:{password}});const session=result.csrf?result:await api('/api/session');await enterApp(session);}catch(err){message('login-error',err.message);}});});
@@ -213,10 +214,8 @@ $('#connect-form').addEventListener('submit',event=>{event.preventDefault();cons
 async function installCurrentJob(button,messageId){await busy(button,async()=>{if(!state.job)return;message(messageId,'');try{const result=await api('/api/deployments/'+encodeURIComponent(state.job.id)+'/install',{body:{fingerprint:state.job.fingerprint}});setStep(2);renderJob(result);pollJob();}catch(err){message(messageId,err.message);}});}
 $('#install-button').addEventListener('click',event=>installCurrentJob(event.currentTarget,'preflight-message'));
 $('#retry-install-button').addEventListener('click',event=>installCurrentJob(event.currentTarget,'install-message'));
-$('#remote-settings').addEventListener('submit',event=>{event.preventDefault();const f=event.currentTarget;busy($('button[type="submit"]',f),async()=>{message('remote-settings-message','正在保存配置并启用服务…','info');try{if(!state.remoteTicket)throw new Error('请先完成 Telegram 登录验证。');const settings=readSettings('remote');f.elements.bark_key.value='';await api(telegramBase('remote')+'/activate',{body:{ticket:state.remoteTicket,settings}});completeDeployment();}catch(err){message('remote-settings-message',err.message);}});});
-$('#remote-test-button').addEventListener('click',event=>testNotification('remote',event.currentTarget));
-$('#copy-bark-url').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#new-bark-url').textContent);toast('Bark 地址已复制');}catch(_){toast('无法自动复制，请长按选择上方地址。');}});
 async function newDeployment(){if(state.job){try{await api('/api/deployments/'+encodeURIComponent(state.job.id)+'/close',{body:{}});}catch(_){}}resetDeployment();}
+$('#copy-password-button').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#done-password').textContent);toast('密码已复制，请妥善保存');}catch(_){toast('无法自动复制，请手动选择密码复制。');}});
 $('#new-deployment-button').addEventListener('click',event=>busy(event.currentTarget,newDeployment));
 $('#retry-connect-button').addEventListener('click',event=>busy(event.currentTarget,newDeployment));
 setInterval(()=>{if(state.authenticated&&state.view==='overview'&&!document.hidden)loadStatus().catch(()=>{});},15000);

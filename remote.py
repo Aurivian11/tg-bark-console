@@ -8,10 +8,30 @@ ROOT = Path(__file__).resolve().parent
 MAX_OUTPUT = 512 * 1024
 HELPER = '/usr/local/sbin/tg-bark-control'
 LOGIN_HELPER = '/usr/local/sbin/tg-bark-login'
+def console_sources():
+    """Everything install_console.py needs, as (local path, relative path) pairs."""
+    from install_console import COPY_DIRS, COPY_FILES
+    sources=[]
+    for name in COPY_FILES:
+        path=ROOT/name
+        if path.is_symlink(): raise RemoteError('unsafe_bundle')
+        if path.is_file(): sources.append((path,name))
+    for directory in COPY_DIRS:
+        for path in sorted((ROOT/directory).rglob('*')):
+            if '__pycache__' in path.parts: continue
+            if path.is_symlink(): raise RemoteError('unsafe_bundle')
+            # control.py / login_bridge.py live once at the repository root.
+            if path.is_file() and not (directory=='bundle' and path.name in ('control.py','login_bridge.py')):
+                sources.append((path,path.relative_to(ROOT).as_posix()))
+    names={relative for _,relative in sources}
+    if not {'install_console.py','install_remote.py','control.py','login_bridge.py','bundle/relay.py','static/app.js','deploy/nginx.conf'}<=names:
+        raise RemoteError('installer_unavailable')
+    return sources
 class RemoteError(Exception):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+CONSOLE_URL_RE = re.compile(r'https://(\[[0-9A-Fa-f:]{2,45}\]|[0-9.]{7,15}):[0-9]{1,5}')
 BARK_URL_RE = re.compile(r'https://(?:\[[0-9A-Fa-f:]{2,45}\]|[0-9.]{7,15})(?::[0-9]{1,5})?')
 FINGERPRINT_RE = re.compile(r'SHA256:[A-Za-z0-9+/=_-]{1,64}')
 def fingerprint_of(key):
@@ -145,9 +165,9 @@ class SSH:
         except (ValueError,TypeError): raise RemoteError('invalid_helper_response') from None
     def login(self): return RemoteLogin(self.channel(LOGIN_HELPER))
     def install(self, job_id, progress):
+        """Install Bark, the relay and this web console on the target; return its console address and password."""
         if not re.fullmatch(r'[a-f0-9]{32}',job_id): raise RemoteError('invalid_job')
-        script,bundle=ROOT/'install_remote.py',ROOT/'bundle'
-        if not script.is_file() or not bundle.is_dir(): raise RemoteError('installer_unavailable')
+        sources=console_sources()
         base='/root/tg-bark-web-install/'+job_id
         sftp=self.client.open_sftp()
         try:
@@ -159,19 +179,13 @@ class SSH:
                     if getattr(exc,'errno',None)==2: sftp.mkdir(path,mode=0o700)
                     else: raise
                 sftp.chmod(path,0o700)
-            mkdir('/root/tg-bark-web-install'); mkdir(base); mkdir(base+'/bundle')
-            # control.py / login_bridge.py have a single source at the repository root.
-            helpers=[ROOT/'control.py',ROOT/'login_bridge.py']
-            if not all(p.is_file() and not p.is_symlink() for p in helpers): raise RemoteError('installer_unavailable')
-            sources=[(script,'install_remote.py')]+[(p,p.name) for p in helpers]
-            if (ROOT/'VERSION').is_file() and not (ROOT/'VERSION').is_symlink(): sources.append((ROOT/'VERSION','VERSION'))
-            for p in sorted(bundle.rglob('*')):
-                if p.is_symlink(): raise RemoteError('unsafe_bundle')
-                if p.is_file() and p.name not in ('control.py','login_bridge.py'): sources.append((p,'bundle/'+p.relative_to(bundle).as_posix()))
+            mkdir('/root/tg-bark-web-install'); mkdir(base)
+            made={base}
             for source,relative in sources:
                 target=base+'/'+relative; directory=base
                 for part in relative.split('/')[:-1]:
-                    directory+='/'+part; mkdir(directory)
+                    directory+='/'+part
+                    if directory not in made: mkdir(directory); made.add(directory)
                 try:
                     attrs=sftp.lstat(target)
                     if not stat.S_ISREG(attrs.st_mode): raise RemoteError('unsafe_remote_path')
@@ -182,10 +196,11 @@ class SSH:
         except Exception: raise RemoteError('upload_failed') from None
         finally: sftp.close()
         self.capture('command -v python3 >/dev/null 2>&1 || { if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1; else dnf -y install python3 >/dev/null 2>&1; fi; }',timeout=300)
-        ch=self.channel('/usr/bin/python3 -u '+shlex.quote(base+'/install_remote.py'))
-        buffer=b''; deadline=time.monotonic()+1200; result={}
+        command='/usr/bin/python3 -u -B '+shlex.quote(base+'/install_console.py')+' --host '+shlex.quote(self.host)+' --result-json'
+        ch=self.channel(command)
+        buffer=b''; deadline=time.monotonic()+2400; result={}; failed=False
         try:
-            ch.sendall((json.dumps({'host':self.host,'install_id':job_id})+'\n').encode());ch.shutdown_write()
+            ch.shutdown_write()
             while True:
                 if time.monotonic()>deadline: raise RemoteError('installation_timeout')
                 if ch.recv_ready():
@@ -195,23 +210,38 @@ class SSH:
                         line,buffer=buffer.split(b'\n',1)
                         try: event=json.loads(line)
                         except ValueError: continue
-                        if isinstance(event,dict) and event.get('event')=='progress':
-                            step=str(event.get('step','')); message=str(event.get('message',''))
-                            if re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',step) and len(message)<=500:
-                                progress({'step':step,'message':message})
-                        elif isinstance(event,dict) and event.get('event')=='error': raise RemoteError('installation_failed')
-                        elif isinstance(event,dict) and event.get('event')=='complete':
-                            # The installer picks the Bark port; report the resulting address to the wizard.
-                            url=event.get('bark_url')
-                            if isinstance(url,str) and BARK_URL_RE.fullmatch(url): result['bark_url']=url
+                        if isinstance(event,dict): failed=self.installer_event(event,progress,result) or failed
                 if ch.recv_stderr_ready(): ch.recv_stderr(32768)
                 if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready(): break
                 time.sleep(.05)
-            if ch.recv_exit_status()!=0: raise RemoteError('installation_failed')
+            if failed or ch.recv_exit_status()!=0 or 'console_url' not in result: raise RemoteError('installation_failed')
             return result
         except RemoteError: raise
         except Exception: raise RemoteError('ssh_disconnected') from None
         finally: ch.close()
+    def installer_event(self, event, progress, result):
+        """Handle one JSON line from install_console.py --result-json; True when it reports failure."""
+        kind=event.get('event')
+        if kind=='progress':
+            step=str(event.get('step','')); message=str(event.get('message',''))
+            if re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',step) and len(message)<=500: progress({'step':step,'message':message})
+        elif kind=='console_preflight' and not event.get('ok'):
+            for check in (event.get('checks') or [])[:20]:
+                if isinstance(check,dict) and not check.get('ok'): progress({'step':'preflight','message':'未通过：'+str(check.get('message',''))[:300]})
+            return True
+        elif kind=='error':
+            progress({'step':'error','message':str(event.get('message','安装未完成。'))[:300]}); return True
+        elif kind=='complete':
+            url=event.get('bark_url')
+            if isinstance(url,str) and BARK_URL_RE.fullmatch(url): result['bark_url']=url
+        elif kind=='console_ready':
+            url,password,bark=event.get('url'),event.get('password'),event.get('bark_url')
+            match=CONSOLE_URL_RE.fullmatch(url) if isinstance(url,str) else None
+            if not match or match.group(1).strip('[]')!=self.host: return True
+            if password is not None and not (isinstance(password,str) and re.fullmatch(r'[A-Za-z0-9_-]{16,128}',password)): return True
+            result.update(console_url=url,admin_password=password)
+            if isinstance(bark,str) and BARK_URL_RE.fullmatch(bark): result['bark_url']=bark
+        return False
 class RemoteLogin:
     def __init__(self, channel):
         self.channel=channel; self.buffer=b''; self.phase='start'

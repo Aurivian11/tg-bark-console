@@ -34,6 +34,8 @@ class FakeSSH:
     def install(self, job_id, progress):
         self.install_id = job_id
         progress({'step': 'packages', 'message': 'Synthetic install completed'})
+        return {'console_url': 'https://8.8.8.8:21000', 'admin_password': 'p' * 32,
+                'bark_url': 'https://8.8.8.8:24443'}
     def control(self, action, payload):
         return {'ok': True, 'service': {'active': True},
                 'settings': {'api_id': 1, 'api_hash': 'synthetic-secret',
@@ -269,6 +271,19 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
                                           json={"ticket": "c" * 32, "settings": {}})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn("local:a1b2c3", owner.tickets)
+
+    async def test_finished_install_hands_off_to_the_new_console(self):
+        headers = await self.login()
+        job_id = await self.new_job(headers)
+        self.assertIsNone((await self.client.get('/api/deployments/' + job_id)).json()['console'])
+        await self.client.post('/api/deployments/' + job_id + '/install', headers=headers,
+                               json={'fingerprint': 'SHA256:synthetic-fingerprint'})
+        await console.JOBS[job_id].task
+        view = (await self.client.get('/api/deployments/' + job_id)).json()
+        self.assertEqual(view['phase'], 'ready')
+        self.assertEqual(view['console'], {'url': 'https://8.8.8.8:21000', 'admin_password': 'p' * 32})
+        self.assertEqual(view['bark_url'], 'https://8.8.8.8:24443')
+        self.assertEqual((await self.other.get('/api/deployments/' + job_id)).status_code, 401)
 
     async def test_retry_install_reuses_id(self):
         headers = await self.login()
@@ -596,6 +611,30 @@ class ReviewFixTests(unittest.TestCase):
             self.assertTrue(remote.BARK_URL_RE.fullmatch(good), good)
         for bad in ('http://203.0.113.9:21345', 'https://evil.example:21345', 'https://203.0.113.9:21345/path'):
             self.assertFalse(remote.BARK_URL_RE.fullmatch(bad), bad)
+
+    def test_installer_events(self):
+        ssh = object.__new__(remote.SSH); ssh.host = '203.0.113.9'
+        seen, result = [], {}
+        handle = lambda event: ssh.installer_event(event, seen.append, result)
+        self.assertFalse(handle({'event': 'progress', 'step': 'console', 'message': '正在安装'}))
+        self.assertTrue(handle({'event': 'console_preflight', 'ok': False, 'checks': [{'ok': True, 'message': 'a'}, {'ok': False, 'message': '80 端口被 caddy 占用'}]}))
+        self.assertTrue(handle({'event': 'error', 'message': 'nginx 校验失败'}))
+        self.assertEqual([s['message'] for s in seen], ['正在安装', '未通过：80 端口被 caddy 占用', 'nginx 校验失败'])
+        self.assertTrue(handle({'event': 'console_ready', 'url': 'https://198.51.100.1:21000', 'password': 'p' * 32}))
+        self.assertTrue(handle({'event': 'console_ready', 'url': 'https://203.0.113.9:21000', 'password': 'bad pass'}))
+        self.assertEqual(result, {})
+        self.assertFalse(handle({'event': 'console_ready', 'url': 'https://203.0.113.9:21000', 'password': 'p' * 32, 'bark_url': 'https://203.0.113.9:24443'}))
+        self.assertEqual(result, {'console_url': 'https://203.0.113.9:21000', 'admin_password': 'p' * 32, 'bark_url': 'https://203.0.113.9:24443'})
+        self.assertFalse(handle({'event': 'console_ready', 'url': 'https://203.0.113.9:21000', 'password': None}))
+        self.assertIsNone(result['admin_password'])
+
+    def test_console_sources_cover_the_installer(self):
+        names = {relative for _, relative in remote.console_sources()}
+        for needed in ('install_console.py', 'install_remote.py', 'control.py', 'login_bridge.py', 'app.py',
+                       'requirements.txt', 'bundle/relay.py', 'bundle/tg-bark-relay@.service', 'deploy/nginx.conf', 'static/index.html'):
+            self.assertIn(needed, names)
+        self.assertNotIn('bundle/control.py', names)
+        self.assertFalse(any('__pycache__' in n or n.startswith('tests_') for n in names))
 
     def test_account_scope_helpers(self):
         self.assertEqual(console.local_scope("main"), "local")
