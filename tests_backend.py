@@ -19,7 +19,9 @@ ORIGINAL_HELPER = console.invoke_local
 
 
 class FakeSSH:
-    def __init__(self, host, port, password):
+    def __init__(self, host, port, password, fingerprint):
+        if fingerprint != 'SHA256:synthetic-fingerprint':
+            raise remote.RemoteError('fingerprint_mismatch')
         self.host = host
         self.port = port
         self.fingerprint = 'SHA256:synthetic-fingerprint'
@@ -75,6 +77,7 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(console, 'verify_password', lambda p: p == 'synthetic-admin'),
             patch.object(console, 'invoke_local', fake_helper),
             patch.object(console, 'SSH', FakeSSH),
+            patch.object(console, 'probe_fingerprint', lambda host, port: 'SHA256:synthetic-fingerprint'),
             patch.object(console.LocalLogin, 'create', AsyncMock(side_effect=FakeLogin)),
         ]
         for item in self.patches:
@@ -106,7 +109,8 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
     async def new_job(self, headers):
         response = await self.client.post('/api/deployments', headers=headers,
             json={'host': '8.8.8.8', 'port': 22, 'username': 'root',
-                  'password': 'synthetic-ssh-password'})
+                  'password': 'synthetic-ssh-password',
+                  'fingerprint': 'SHA256:synthetic-fingerprint'})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn('synthetic-ssh-password', response.text)
         return response.json()['id']
@@ -221,6 +225,18 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('password', vars(console.JOBS[job_id].ssh))
         response = await self.client.get('/api/deployments/' + job_id + '/status')
         self.assertNotIn('bark_key', response.json()['settings'])
+    async def test_fingerprint_is_confirmed_before_password(self):
+        headers = await self.login()
+        response = await self.client.post('/api/deployments/fingerprint', headers=headers,
+            json={'host': '8.8.8.8', 'port': 22})
+        self.assertEqual(response.json()['fingerprint'], 'SHA256:synthetic-fingerprint')
+        response = await self.client.post('/api/deployments', headers=headers,
+            json={'host': '8.8.4.4', 'port': 22, 'password': 'synthetic-ssh-password'})
+        self.assertEqual(response.json()['error']['code'], 'fingerprint_required')
+        response = await self.client.post('/api/deployments', headers=headers,
+            json={'host': '8.8.4.4', 'port': 22, 'password': 'synthetic-ssh-password',
+                  'fingerprint': 'SHA256:someone-else'})
+        self.assertEqual(response.json()['error']['code'], 'fingerprint_mismatch')
     async def test_retry_install_reuses_id(self):
         headers = await self.login()
         job_id = await self.new_job(headers)
@@ -463,8 +479,9 @@ class RemoteProtocolTests(unittest.TestCase):
                 return transport
             def close(self):
                 pass
+        expected = remote.fingerprint_of(SimpleNamespace(asbytes=lambda: b'synthetic-key'))
         with patch.object(remote.paramiko, 'SSHClient', return_value=Client()):
-            ssh = remote.SSH('8.8.8.8', 22, 'synthetic')
+            ssh = remote.SSH('8.8.8.8', 22, 'synthetic', expected)
         self.assertIsNone(handler.password)
         self.assertTrue(ssh.fingerprint.startswith('SHA256:'))
         self.assertNotIn('password', vars(ssh))
@@ -492,6 +509,33 @@ class ReviewFixTests(unittest.TestCase):
             console.validate_login_start({"phone": "+123456"})
         flow = SimpleNamespace(phase="password_required")
         self.assertEqual(console.validate_login_submit(flow, {"password": "p" * 512})["password"], "p" * 512)
+
+    def test_pinned_policy_rejects_unconfirmed_host_key(self):
+        key = SimpleNamespace(asbytes=lambda: b'synthetic-key')
+        policy = remote.PinnedHostKey(remote.fingerprint_of(key))
+        policy.missing_host_key(None, '8.8.8.8', key)
+        with self.assertRaises(remote.HostKeyMismatch):
+            policy.missing_host_key(None, '8.8.8.8', SimpleNamespace(asbytes=lambda: b'other-key'))
+        with self.assertRaises(remote.RemoteError):
+            remote.validate_fingerprint('not-a-fingerprint')
+
+    def test_password_never_sent_when_host_key_differs(self):
+        attempts = []
+        class Client:
+            def set_missing_host_key_policy(self, policy):
+                self.policy = policy
+            def connect(inner, **kwargs):
+                # paramiko consults the policy after key exchange and before auth.
+                inner.policy.missing_host_key(inner, kwargs['hostname'], SimpleNamespace(asbytes=lambda: b'mitm-key'))
+                attempts.append(kwargs['password'])
+            def close(self):
+                pass
+        expected = remote.fingerprint_of(SimpleNamespace(asbytes=lambda: b'real-key'))
+        with patch.object(remote.paramiko, 'SSHClient', return_value=Client()):
+            with self.assertRaises(remote.RemoteError) as ctx:
+                remote.SSH('8.8.8.8', 22, 'synthetic', expected)
+        self.assertEqual(ctx.exception.code, 'fingerprint_mismatch')
+        self.assertEqual(attempts, [])
 
     def test_new_settings_fields_are_writable(self):
         data = console.writable_settings({"monitor_enabled": True, "quiet_mode": "defer"})

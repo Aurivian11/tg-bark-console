@@ -1,5 +1,5 @@
 """Bounded SSH transport; no credential persistence or local SSH cache."""
-import base64, hashlib, ipaddress, json, logging, re, shlex, stat, time
+import base64, hashlib, ipaddress, json, logging, re, shlex, socket, stat, time
 from pathlib import Path
 import paramiko
 logging.getLogger('paramiko').setLevel(logging.CRITICAL)
@@ -11,7 +11,10 @@ class RemoteError(Exception):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
-def validate_target(data):
+FINGERPRINT_RE = re.compile(r'SHA256:[A-Za-z0-9+/=_-]{1,64}')
+def fingerprint_of(key):
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+def validate_endpoint(data):
     if not isinstance(data, dict): raise RemoteError('invalid_target')
     try:
         host = str(ipaddress.ip_address(str(data.get('host', '')).strip()))
@@ -21,6 +24,34 @@ def validate_target(data):
         if isinstance(port, bool) or not str(port).isdigit(): raise ValueError()
         port = int(port)
         if not 1 <= port <= 65535 or data.get('username', 'root') != 'root': raise ValueError()
+    except (ValueError, TypeError): raise RemoteError('invalid_target') from None
+    return host, port
+def validate_fingerprint(value):
+    if not isinstance(value, str) or not FINGERPRINT_RE.fullmatch(value): raise RemoteError('fingerprint_required')
+    return value
+def probe_fingerprint(host, port):
+    """Read the host key without authenticating, so it can be confirmed before any password is sent."""
+    transport = None
+    try:
+        sock = socket.create_connection((host, port), timeout=12)
+        transport = paramiko.Transport(sock)
+        transport.banner_timeout = 15
+        transport.start_client(timeout=15)
+        return fingerprint_of(transport.get_remote_server_key())
+    except Exception: raise RemoteError('ssh_connect_failed') from None
+    finally:
+        if transport is not None: transport.close()
+class HostKeyMismatch(paramiko.SSHException):
+    pass
+class PinnedHostKey(paramiko.MissingHostKeyPolicy):
+    """Abort the handshake before authentication unless the key matches the confirmed fingerprint."""
+    def __init__(self, expected):
+        self.expected = expected
+    def missing_host_key(self, client, hostname, key):
+        if fingerprint_of(key) != self.expected: raise HostKeyMismatch('host key mismatch')
+def validate_target(data):
+    host, port = validate_endpoint(data)
+    try:
         password = data.get('password')
         if not isinstance(password, str) or not 1 <= len(password) <= 512 or '\x00' in password: raise ValueError()
     except (ValueError, TypeError): raise RemoteError('invalid_target') from None
@@ -35,17 +66,20 @@ done
 if [ -e /opt/tg-bark-relay ] || [ -e /etc/tg-bark-relay ] || [ -e /etc/systemd/system/bark-server.service ] || [ -e /var/lib/bark-server ]; then printf 'existing=1\n'; else printf 'existing=0\n'; fi
 '''
 class SSH:
-    def __init__(self, host, port, password):
+    def __init__(self, host, port, password, fingerprint):
         self.host, self.port = host, port
+        expected = validate_fingerprint(fingerprint)
         self.client = paramiko.SSHClient()
-        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.client.set_missing_host_key_policy(PinnedHostKey(expected))
         try:
             self.client.connect(hostname=host, port=port, username='root', password=password, allow_agent=False, look_for_keys=False, timeout=12, banner_timeout=15, auth_timeout=15)
             transport = self.client.get_transport(); transport.set_keepalive(20)
             handler = getattr(transport,'auth_handler',None)
             if handler is not None and hasattr(handler,'password'):handler.password=None
-            key = transport.get_remote_server_key()
-            self.fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+            self.fingerprint = fingerprint_of(transport.get_remote_server_key())
+            if self.fingerprint != expected: raise HostKeyMismatch('host key mismatch')
+        except HostKeyMismatch:
+            self.close(); raise RemoteError('fingerprint_mismatch') from None
         except paramiko.AuthenticationException:
             self.close(); raise RemoteError('ssh_auth_failed') from None
         except Exception:
