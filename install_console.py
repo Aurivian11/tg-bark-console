@@ -59,6 +59,63 @@ def read_state():
         return data
     except (OSError,ValueError):raise InstallError('控制台安装记录损坏，请先检查 '+str(INSTALL_STATE))
 
+def relay_instances():
+    """(unit, health file) for every active relay: the main one and any tg-bark-relay@<id>."""
+    out=[]
+    if command(['systemctl','is-active','--quiet','tg-bark-relay.service'],check=False).returncode==0:
+        out.append(('tg-bark-relay.service',Path('/run/tg-bark-relay/health.json')))
+    p=command(['systemctl','list-units','--plain','--no-legend','--state=active','tg-bark-relay@*.service'],check=False)
+    for line in p.stdout.splitlines():
+        m=re.match(r'tg-bark-relay@([a-z0-9]{1,16})\.service\s',line+' ')
+        if m:out.append((m.group(0).strip(),Path('/run/tg-bark-relay-accounts')/m.group(1)/'health.json'))
+    return out
+def relay_healthy(unit,health,previous,seconds=150):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        pid=unit_pid(unit)
+        try:h=json.loads(health.read_text())
+        except (OSError,ValueError):h={}
+        if pid and pid!=previous and h.get('pid')==pid and h.get('rpc_status')=='ok':return True
+        if command(['systemctl','is-failed','--quiet',unit],check=False).returncode==0 and time.monotonic()>end-seconds+5:return False
+        time.sleep(1)
+    return False
+def restart_relays(instances):
+    failed=[]
+    for unit,health in instances:
+        previous=unit_pid(unit)
+        command(['systemctl','--no-block','restart',unit],check=False)
+        if not relay_healthy(unit,health,previous):failed.append(unit)
+    return failed
+def update_relay_code():
+    """Bring a relay this project installed (it has MANIFEST.json) to this release.
+
+    Running relays are restarted and must report healthy; otherwise the previous files are
+    restored and the relays restarted again. Hand-installed relays are left untouched."""
+    if not (RELAY/'MANIFEST.json').is_file():
+        say('现有转发程序不是由本项目安装（没有 MANIFEST.json），保留原代码不更新。');return False
+    changed=[]
+    for name in base.RELAY_FILES:
+        source=DEST/'bundle'/name
+        compile(source.read_text(),str(source),'exec')
+        if not (RELAY/name).is_file() or (RELAY/name).read_bytes()!=source.read_bytes():changed.append(name)
+    # Templates for extra accounts may be missing on older installs; never overwrite existing units.
+    added_units=[n for n in base.UNIT_FILES if not (SYSTEMD/n).exists()]
+    for name in added_units:atomic(SYSTEMD/name,(DEST/'bundle'/name).read_bytes(),0o644)
+    if added_units:command(['systemctl','daemon-reload'])
+    if not changed:
+        base.write_manifests();say('转发程序已是当前版本。');return False
+    previous={name:(RELAY/name).read_bytes() for name in changed if (RELAY/name).is_file()}
+    instances=relay_instances()
+    for name in changed:atomic(RELAY/name,(DEST/'bundle'/name).read_bytes(),0o644)
+    say('已更新转发程序：'+'、'.join(changed)+('，正在重启运行中的转发服务并检查连接…' if instances else '（转发服务未运行，无需重启）。'))
+    failed=restart_relays(instances)
+    if failed:
+        for name in changed:
+            if name in previous:atomic(RELAY/name,previous[name],0o644)
+        restart_relays(instances)
+        raise InstallError('转发程序更新后未通过健康检查（'+'、'.join(failed)+'），已恢复原版本并重启。')
+    base.write_manifests()
+    return True
 def unit_pid(unit):
     p=command(['systemctl','show',unit,'--property=MainPID','--value'],check=False)
     try:return int(p.stdout.strip())
@@ -293,6 +350,10 @@ def perform(host,port,backend,report,bark_port=None,reset_password=False):
     make_venv_readable(DEST/'venv')
     AGENT.mkdir(parents=True,exist_ok=True);AGENT.chmod(0o755)
     for name in ('control.py','login_bridge.py'):atomic(AGENT/name,(DEST/name).read_bytes(),0o644)
+    update_relay_code()
+    if (base.ACME_HOME/'acme.sh').is_file() and (SYSTEMD/'bark-cert-renew.service').is_file():
+        # Older installs renewed with a fixed challenge mode; switch them to re-detection.
+        base.install_renewal();command(['systemctl','daemon-reload'])
     # Root wrappers are not sudo grants; the web process uses the Unix broker.
     for name,module in [('tg-bark-control','control.py'),('tg-bark-login','login_bridge.py')]:
         wrapper='#!/bin/sh\n[ "$#" -eq 0 ] || exit 64\nexec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -u -B /opt/tg-bark-console-agent/'+module+'\n'

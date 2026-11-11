@@ -1,5 +1,5 @@
 """Installer simulation; no system mutations or network calls."""
-import importlib.util,io,json,tempfile,unittest
+import contextlib,importlib.util,io,json,tempfile,time,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,6 +66,9 @@ class InstallerTests(unittest.TestCase):
    self.assertEqual(len(environment_steps),2)
    self.assertTrue(all(kw.get('umask')==0o022 for kw in environment_steps))
    self.assertEqual(path('/opt/tg-bark-relay/venv').stat().st_mode&0o777,0o755)
+   service=path('/etc/systemd/system/bark-cert-renew.service').read_text()
+   self.assertIn('ExecStart=/usr/bin/python3 -B /var/lib/tg-bark-acme/cert_renew.py --renew',service)
+   self.assertIn('def renew_certificate',path('/var/lib/tg-bark-acme/cert_renew.py').read_text())
    issue=[c for c in calls if '--issue' in c]
    self.assertEqual(len(issue),1);self.assertIn(expect,issue[0])
    self.assertEqual(json.loads(x.STATE.read_text())['cert_mode'],'alpn' if expect=='--alpn' else 'standalone')
@@ -201,6 +204,57 @@ class CertificateSharingTests(unittest.TestCase):
             self.assertIsNotNone(error)
             self.assertFalse(conf.exists())
             self.assertFalse(enabled.is_symlink())
+
+    def renew(self, used, owner='', due_in=-60, prior='standalone', check_only=False):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        state = root / 'state.json'
+        state.write_text(json.dumps({'host': '203.0.113.9', 'bark_port': 24443, 'cert_mode': prior, 'install_id': 'a' * 32}))
+        conf = root / 'acme' / '203.0.113.9_ecc' / '203.0.113.9.conf'
+        conf.parent.mkdir(parents=True)
+        conf.write_text("Le_Webroot='no'\nLe_NextRenewTime='%d'\n" % int(time.time() + due_in))
+        runs, shares = [], []
+        with patch.object(self.x, 'STATE', state), patch.object(self.x, 'ACME_HOME', root / 'acme'), \
+             patch.object(self.x, 'listening_ports', return_value=set(used)), patch.object(self.x, 'port_owner', return_value=owner), \
+             patch.object(self.x, 'run', side_effect=lambda args, *a, **k: runs.append(args) or ''), \
+             patch.object(self.x, 'open_firewall', return_value=[]), \
+             patch.object(self.x, 'share_nginx', side_effect=lambda h: shares.append(('nginx', h))), \
+             patch.object(self.x, 'share_apache', side_effect=lambda h: shares.append(('apache', h))), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.x.renew_certificate(check_only=check_only)
+        return runs, shares, json.loads(state.read_text()), out.getvalue()
+
+    def test_renewal_waits_until_due(self):
+        runs, shares, state, out = self.renew(set(), due_in=3600 * 30)
+        self.assertEqual((runs, shares), ([], []))
+        self.assertIn('未到续期时间', out)
+
+    def test_renewal_switches_mode_when_ports_changed(self):
+        # Installed with a free port 80; since then nginx took 80 and 443.
+        runs, shares, state, out = self.renew({80, 443}, owner='nginx', prior='standalone')
+        self.assertEqual(shares, [('nginx', '203.0.113.9')])
+        issue = next(r for r in runs if '--issue' in r)
+        self.assertIn('--webroot', issue); self.assertIn('--force', issue)
+        self.assertTrue(any('--install-cert' in r for r in runs))
+        self.assertEqual(state['cert_mode'], 'nginx')
+        self.assertIn('上次为 standalone', out)
+
+    def test_renewal_prefers_free_ports(self):
+        runs, shares, state, _ = self.renew({80}, owner='caddy', prior='nginx')
+        self.assertIn('--alpn', next(r for r in runs if '--issue' in r))
+        self.assertEqual((shares, state['cert_mode']), ([], 'alpn'))
+        runs, _, state, _ = self.renew(set(), prior='alpn')
+        self.assertIn('--standalone', next(r for r in runs if '--issue' in r))
+
+    def test_renewal_without_any_mode_fails_loudly(self):
+        with self.assertRaises(self.x.InstallError) as ctx:
+            self.renew({80, 443}, owner='caddy')
+        self.assertIn('caddy', ctx.exception.message)
+
+    def test_renewal_check_is_read_only(self):
+        runs, shares, state, out = self.renew({80, 443}, owner='nginx', check_only=True)
+        self.assertEqual((runs, shares, state['cert_mode']), ([], [], 'standalone'))
+        self.assertEqual(json.loads(out)['mode'], 'nginx')
 
     def test_share_nginx_refuses_existing_site_for_the_ip(self):
         dump = '# configuration file /etc/nginx/conf.d/site.conf:\nserver { listen 80; server_name 203.0.113.9; }\n'

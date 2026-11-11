@@ -326,6 +326,53 @@ def share_apache(host):
  except Exception:
   if enabled is not None and enabled.is_symlink() and not conf.exists():enabled.unlink()
   raise
+ACME_HOME=Path('/var/lib/tg-bark-acme')
+RENEW_SCRIPT=ACME_HOME/'cert_renew.py'
+RENEW_SERVICE="""[Unit]
+Description=Renew Bark IP certificate (re-detects how the ACME challenge can be answered)
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /var/lib/tg-bark-acme/cert_renew.py --renew
+UMask=0077
+TimeoutStartSec=900
+"""
+def install_renewal():
+ """Renewal runs a copy of this file so it can pick the challenge mode again every time."""
+ with open(__file__) as source:atomic(RENEW_SCRIPT,source.read(),0o700)
+ atomic(UNIT/'bark-cert-renew.service',RENEW_SERVICE,0o644)
+def install_cert(acme,home,host):
+ run([str(acme),'--install-cert','--home',str(home),'-d',host,'--ecc','--key-file','/etc/bark/tls/key.pem','--fullchain-file','/etc/bark/tls/fullchain.pem','--reloadcmd','systemctl try-restart bark-server.service'],120)
+def renewal_plan():
+ """(host, state, seconds until due, mode, owner of port 80) as of right now."""
+ state=json.loads(STATE.read_text())
+ if not isinstance(state,dict):raise InstallError('renew_state','安装记录格式不正确，无法续期。')
+ host=str(ipaddress.ip_address(state['host']))
+ conf=ACME_HOME/(host+'_ecc')/(host+'.conf')
+ m=re.search(r"^Le_NextRenewTime='?(\d+)'?\s*$",conf.read_text(),re.M) if conf.is_file() else None
+ due_in=int(m.group(1))-time.time() if m else 0
+ used=listening_ports();owner80=port_owner(80) if 80 in used else ''
+ return host,state,due_in,certificate_mode(used,owner80,state.get('bark_port')),owner80
+def renew_certificate(check_only=False):
+ """Timer entry point: renew only when due, choosing the challenge mode from the ports in use now."""
+ host,state,due_in,mode,owner80=renewal_plan()
+ text=CERT_MODE_TEXT[mode] if mode else certificate_problem(owner80)
+ if check_only:
+  print(json.dumps({'host':host,'due_in_hours':round(max(0,due_in)/3600,1),'mode':mode,'previous_mode':state.get('cert_mode'),'detail':text},ensure_ascii=False))
+  return
+ if due_in>0:print('证书未到续期时间，还有 %.1f 小时。'%(due_in/3600),flush=True);return
+ if mode is None:raise InstallError('port_conflict','无法续期：'+text)
+ print('续期证书：'+text+('（上次为 '+str(state.get('cert_mode'))+'）' if state.get('cert_mode')!=mode else ''),flush=True)
+ open_firewall([443 if mode=='alpn' else 80])
+ if mode=='nginx':share_nginx(host)
+ elif mode=='apache':share_apache(host)
+ acme=ACME_HOME/'acme.sh'
+ run(issue_command(acme,ACME_HOME,host,mode)+['--force'],300)
+ install_cert(acme,ACME_HOME,host)
+ state.update(cert_mode=mode,cert_renewed=int(time.time()))
+ atomic(STATE,json.dumps(state))
+ print('续期完成。',flush=True)
 def issue_command(acme,home,host,mode):
  cmd=[str(acme),'--issue','--home',str(home),'--server','letsencrypt']
  if mode in ('nginx','apache'):cmd+=['--webroot',str(ACME_WEBROOT)]
@@ -480,20 +527,11 @@ def main():
   elif cert_mode=='apache':share_apache(host)
   if not valid:
    run(issue_command(acme,home,host,cert_mode),300,ok=(0,2))
-   run([str(acme),'--install-cert','--home',str(home),'-d',host,'--ecc','--key-file','/etc/bark/tls/key.pem','--fullchain-file','/etc/bark/tls/fullchain.pem','--reloadcmd','systemctl try-restart bark-server.service'],120)
+   install_cert(acme,home,host)
   for p in (cert,Path('/etc/bark/tls/key.pem')):
    if not p.exists():raise InstallError('certificate_failed','证书未准备好，请检查公网 '+str(cert_port)+' 端口是否可达后重试。')
    p.chmod(0o600)
-  atomic(UNIT/'bark-cert-renew.service','''[Unit]
- Description=Renew Bark IP certificate
- Wants=network-online.target
- After=network-online.target
- [Service]
- Type=oneshot
- ExecStart=/var/lib/tg-bark-acme/acme.sh --cron --home /var/lib/tg-bark-acme
- UMask=0077
- TimeoutStartSec=600
- ''',0o644)
+  install_renewal()
   atomic(UNIT/'bark-cert-renew.timer','''[Unit]
  Description=Check Bark certificate renewal twice daily
  [Timer]
@@ -518,7 +556,11 @@ def main():
  finally:
   lock.close()
 
-if __name__=='__main__':
+if __name__=='__main__' and sys.argv[1:] in (['--renew'],['--renew-check']):
+ try:renew_certificate(check_only=sys.argv[1]=='--renew-check')
+ except InstallError as e:print('续期失败：'+e.message,file=sys.stderr);sys.exit(1)
+ except Exception as e:print('续期失败：'+type(e).__name__,file=sys.stderr);sys.exit(1)
+elif __name__=='__main__':
  try:main()
  except InstallError as e:
   emit('error',code=e.code,message=e.message);sys.exit(1)

@@ -181,6 +181,81 @@ class RedeployTests(unittest.TestCase):
         self.assertIn("--result-json --reset-password", source)
 
 
+class RelayUpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.relay, self.dest, self.units = root / 'relay', root / 'dest', root / 'units'
+        for d in (self.relay, self.dest / 'bundle', self.units):
+            d.mkdir(parents=True)
+        for name in m.base.RELAY_FILES:
+            (self.dest / 'bundle' / name).write_text('NEW = "%s"\n' % name)
+            (self.relay / name).write_text('OLD = "%s"\n' % name)
+        for name in m.base.UNIT_FILES:
+            (self.dest / 'bundle' / name).write_text('[Unit]\n')
+            if '@' not in name:
+                (self.units / name).write_text('[Unit]\nDescription=existing\n')
+        (self.relay / 'MANIFEST.json').write_text('{}')
+        self.manifests, self.restarts, self.commands = [], [], []
+        for p in (patch.object(m, 'RELAY', self.relay), patch.object(m, 'DEST', self.dest), patch.object(m, 'SYSTEMD', self.units),
+                  patch.object(m, 'atomic', lambda path, data, mode=0o600: Path(path).write_bytes(data if isinstance(data, bytes) else data.encode())),
+                  patch.object(m.base, 'write_manifests', lambda *a, **k: self.manifests.append(1)),
+                  patch.object(m, 'command', lambda args, **k: self.commands.append(args) or SimpleNamespace(returncode=0, stdout='')),
+                  patch.object(m, 'say', lambda message, flush=True: None)):
+            p.start(); self.addCleanup(p.stop)
+
+    def code(self, name='relay.py'):
+        return (self.relay / name).read_text()
+
+    def test_running_relay_is_updated_and_restarted(self):
+        instances = [('tg-bark-relay.service', Path('/x')), ('tg-bark-relay@a1b2c3.service', Path('/y'))]
+        with patch.object(m, 'relay_instances', return_value=instances), \
+             patch.object(m, 'restart_relays', side_effect=lambda i: self.restarts.append(i) or []):
+            self.assertTrue(m.update_relay_code())
+        self.assertTrue(all(self.code(n).startswith('NEW') for n in m.base.RELAY_FILES))
+        self.assertEqual(self.restarts, [instances])
+        self.assertEqual(self.manifests, [1])
+        self.assertTrue((self.units / 'tg-bark-relay@.service').exists())
+        self.assertEqual((self.units / 'tg-bark-relay.service').read_text(), '[Unit]\nDescription=existing\n')
+        self.assertIn(['systemctl', 'daemon-reload'], self.commands)
+
+    def test_stopped_relay_is_updated_without_restart(self):
+        with patch.object(m, 'relay_instances', return_value=[]), \
+             patch.object(m, 'restart_relays', side_effect=lambda i: self.restarts.append(i) or []):
+            self.assertTrue(m.update_relay_code())
+        self.assertTrue(self.code().startswith('NEW'))
+        self.assertEqual(self.restarts, [[]])
+
+    def test_failed_health_check_restores_previous_code(self):
+        calls = []
+        with patch.object(m, 'relay_instances', return_value=[('tg-bark-relay.service', Path('/x'))]), \
+             patch.object(m, 'restart_relays', side_effect=lambda i: calls.append(self.code()) or (['tg-bark-relay.service'] if len(calls) == 1 else [])):
+            with self.assertRaises(m.InstallError):
+                m.update_relay_code()
+        self.assertTrue(calls[0].startswith('NEW') and calls[1].startswith('OLD'))
+        self.assertTrue(self.code().startswith('OLD'))
+        self.assertEqual(self.manifests, [])
+
+    def test_hand_installed_relay_is_left_alone(self):
+        (self.relay / 'MANIFEST.json').unlink()
+        self.assertFalse(m.update_relay_code())
+        self.assertTrue(self.code().startswith('OLD'))
+
+    def test_current_code_is_a_no_op(self):
+        for name in m.base.RELAY_FILES:
+            (self.relay / name).write_text('NEW = "%s"\n' % name)
+        with patch.object(m, 'restart_relays') as restart:
+            self.assertFalse(m.update_relay_code())
+        restart.assert_not_called()
+        self.assertEqual(self.manifests, [1])
+
+    def test_broken_new_code_never_replaces_the_relay(self):
+        (self.dest / 'bundle' / 'relay.py').write_text('def broken(:\n')
+        with self.assertRaises(SyntaxError):
+            m.update_relay_code()
+        self.assertTrue(self.code().startswith('OLD'))
+
+
 class ResultJsonTests(unittest.TestCase):
     def run_main(self, report, perform_result=None, perform_error=None):
         out = io.StringIO()
