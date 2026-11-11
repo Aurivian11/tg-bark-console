@@ -606,6 +606,16 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse(self.preflight(port_0050='busy', port_01BB='busy', owner80='caddy')['ports'])
         self.assertFalse(self.preflight(port_0050='busy', port_01BB='busy')['ports'])
 
+    def test_redeploy_onto_a_server_this_project_installed(self):
+        self.assertTrue(all(self.preflight(existing='1', ours='1', console='0').values()))
+        self.assertTrue(self.preflight(existing='1', ours='1', console='1', port_0050='busy', port_01BB='busy')['ports'])
+        self.assertFalse(self.preflight(existing='1', ours='0')['existing'])
+        ssh = object.__new__(remote.SSH)
+        fields = {'existing': '1', 'ours': '1', 'console': '0'}
+        self.assertIn('补装网页控制台', ssh.existing_check(fields)['message'])
+        self.assertIn('更新已有控制台', ssh.existing_check(dict(fields, console='1'))['message'])
+        self.assertIn('ours=', remote.PREFLIGHT)
+
     def test_installer_bark_address_format(self):
         for good in ('https://203.0.113.9:21345', 'https://203.0.113.9', 'https://[2001:db8::1]:21345'):
             self.assertTrue(remote.BARK_URL_RE.fullmatch(good), good)

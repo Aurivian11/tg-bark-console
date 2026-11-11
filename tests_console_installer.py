@@ -150,6 +150,37 @@ class FreshInstallPermissionTests(unittest.TestCase):
     return root/value.removeprefix('/proc').lstrip('/') if value=='/proc' or value.startswith('/proc/') else Path(value)
    with patch.object(m,'Path',side_effect=mapped),patch.object(m,'command',side_effect=AssertionError('must not execute ss')):
     self.assertEqual(m.listeners(),{9088:{123},9443:set()})
+class RedeployTests(unittest.TestCase):
+    def test_unfinished_wizard_bootstrap_is_resumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state.json'
+            with patch.object(m.base, 'STATE', state):
+                self.assertIsNone(m.unfinished_bootstrap('8.8.8.8'))
+                for content, want in ((['x'], None), ({'install_id': 'a' * 32, 'host': '8.8.8.8', 'phase': 'ready'}, None),
+                                      ({'install_id': 'a' * 32, 'host': '8.8.4.4', 'phase': 'installing'}, None),
+                                      ({'install_id': '../x', 'host': '8.8.8.8', 'phase': 'installing'}, None),
+                                      ({'install_id': 'a' * 32, 'host': '8.8.8.8', 'phase': 'installing'}, 'a' * 32)):
+                    state.write_text(json.dumps(content))
+                    self.assertEqual(m.unfinished_bootstrap('8.8.8.8'), want, content)
+                state.write_text('not json')
+                self.assertIsNone(m.unfinished_bootstrap('8.8.8.8'))
+
+    def test_reset_password_replaces_existing_admin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(m, 'CONFIG', Path(tmp)):
+                first = m.create_admin()
+                self.assertIsNone(m.create_admin())
+                second = m.create_admin(reset=True)
+                self.assertTrue(first and second and first != second)
+                saved = json.loads((Path(tmp) / 'admin.json').read_text())
+                digest = hashlib.scrypt(second.encode(), salt=bytes.fromhex(saved['salt']), n=16384, r=8, p=1, dklen=32).hex()
+                self.assertEqual(digest, saved['hash'])
+
+    def test_wizard_requests_a_fresh_password(self):
+        source = (Path(m.__file__).parent / 'remote.py').read_text()
+        self.assertIn("--result-json --reset-password", source)
+
+
 class ResultJsonTests(unittest.TestCase):
     def run_main(self, report, perform_result=None, perform_error=None):
         out = io.StringIO()
@@ -158,7 +189,7 @@ class ResultJsonTests(unittest.TestCase):
              patch.object(m, 'resolve_ports', return_value=(21000, 22000)), patch.object(m, 'listeners', return_value={}), \
              patch.object(m, 'read_state', return_value={}), patch('builtins.open', unittest.mock.mock_open()), \
              patch.object(m.fcntl, 'flock'), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = m.main(['--host', '8.8.8.8', '--result-json'])
+            code = m.main(['--host', '8.8.8.8', '--result-json', '--reset-password'])
         m.JSON_OUTPUT = False
         return code, [json.loads(line) for line in out.getvalue().splitlines()]
 

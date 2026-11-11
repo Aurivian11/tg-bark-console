@@ -175,6 +175,14 @@ def free_port_80(family):
         if not backup.exists():atomic(backup,main.read_bytes(),0o644)
         atomic(main,MINIMAL_NGINX,0o644)
 
+def unfinished_bootstrap(host):
+    """install_id of an install_remote.py run for this host that never reached 'ready', if any."""
+    try:state=json.loads(base.STATE.read_text()) if base.STATE.is_file() else {}
+    except (OSError,ValueError):return None
+    if not isinstance(state,dict):return None
+    ident=str(state.get('install_id',''))
+    if state.get('phase')!='ready' and state.get('host')==host and re.fullmatch('[0-9a-f]{32}',ident):return ident
+    return None
 def check(host,port,backend):
     checks=[]
     def add(name,ok,message):checks.append({'name':name,'ok':bool(ok),'message':message})
@@ -188,6 +196,10 @@ def check(host,port,backend):
     resume=bool(saved.get('bootstrap_install_id') and not saved.get('bootstrap_done'))
     add('install_record',not resume or (saved.get('host')==host and re.fullmatch('[0-9a-f]{32}',str(saved.get('bootstrap_install_id','')))),'未完成的安装只能使用原主机地址继续。')
     present=any(p.exists() for p in (RELAY,Path('/etc/tg-bark-relay/relay.env'),SYSTEMD/'bark-server.service'))
+    # A bootstrap the deployment wizard started but did not finish: continue it under its own install id.
+    bootstrap_id=saved.get('bootstrap_install_id') if resume else None
+    wizard=unfinished_bootstrap(host) if present and not resume else None
+    if wizard:resume,bootstrap_id=True,wizard
     if present and not resume:
         required=(RELAY/'relay.py',RELAY/'venv/bin/python',Path('/etc/tg-bark-relay/relay.env'),SYSTEMD/'tg-bark-relay.service',SYSTEMD/'bark-server.service')
         complete=all(p.is_file() for p in required)
@@ -207,7 +219,7 @@ def check(host,port,backend):
     if not present and not resume:
         owner=base.port_owner(80) if 80 in ports else '';mode=base.certificate_mode(set(ports),owner)
         add('bark_ports',mode is not None,base.CERT_MODE_TEXT[mode]+'（Bark 端口随机生成）' if mode else base.certificate_problem(owner))
-    return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'port':port,'backend_port':backend,'family':system['family'],'system':system['name'],'relay_present':present,'resume_bootstrap':resume,'checks':checks}
+    return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'port':port,'backend_port':backend,'family':system['family'],'system':system['name'],'relay_present':present,'resume_bootstrap':resume,'bootstrap_install_id':bootstrap_id,'checks':checks}
 def copy_sources():
     DEST.mkdir(parents=True,exist_ok=True);DEST.chmod(0o755)
     for name in COPY_FILES:
@@ -224,10 +236,10 @@ def copy_sources():
             target=DEST/path.relative_to(SOURCE)
             if path.is_dir():target.mkdir(parents=True,exist_ok=True);target.chmod(0o755)
             elif path.is_file():atomic(target,path.read_bytes(),0o644)
-def create_admin():
+def create_admin(reset=False):
     path=CONFIG/'admin.json'
-    if path.exists():
-        if path.is_symlink():raise InstallError('admin.json 不能是符号链接。')
+    if path.is_symlink():raise InstallError('admin.json 不能是符号链接。')
+    if path.exists() and not reset:
         try:
             saved=json.loads(path.read_text())
             if len(bytes.fromhex(saved['hash']))!=32 or len(bytes.fromhex(saved['salt']))<16:raise ValueError()
@@ -253,11 +265,11 @@ def say(message,flush=True):
     """Human-readable progress, or one JSON event per line for the deployment wizard."""
     if JSON_OUTPUT:print(json.dumps({'event':'progress','step':'console','message':message},ensure_ascii=False),flush=True)
     else:print(message,flush=True)
-def perform(host,port,backend,report,bark_port=None):
+def perform(host,port,backend,report,bark_port=None,reset_password=False):
     os.umask(0o077)
     saved=read_state();copy_sources();family=report['family']
     if not report['relay_present'] or report['resume_bootstrap']:
-        ident=saved.get('bootstrap_install_id') or secrets.token_hex(16)
+        ident=report.get('bootstrap_install_id') or saved.get('bootstrap_install_id') or secrets.token_hex(16)
         saved.update(host=host,bootstrap_install_id=ident,bootstrap_done=False)
         INSTALL_STATE.parent.mkdir(parents=True,exist_ok=True);INSTALL_STATE.parent.chmod(0o700);atomic(INSTALL_STATE,json.dumps(saved)+'\n')
         say('正在安装 Bark 和通知服务基础环境……',flush=True)
@@ -286,7 +298,7 @@ def perform(host,port,backend,report,bark_port=None):
         wrapper='#!/bin/sh\n[ "$#" -eq 0 ] || exit 64\nexec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -u -B /opt/tg-bark-console-agent/'+module+'\n'
         atomic(Path('/usr/local/sbin')/name,wrapper,0o755)
     CONFIG.mkdir(parents=True,exist_ok=True);CONFIG.chmod(0o700)
-    password=create_admin()
+    password=create_admin(reset_password)
     # In JSON mode the password only travels in the final result event, never as progress text.
     if password:
         if not JSON_OUTPUT:say('初始管理密码（仅显示一次，请立即保存）：'+password,flush=True)
@@ -337,6 +349,7 @@ def main(argv=None):
     parser.add_argument('--port',type=int,default=None,help='网页 HTTPS 端口；不指定时沿用已安装的端口，全新安装则随机生成')
     parser.add_argument('--bark-port',type=int,default=None,help='Bark HTTPS 端口，仅全新安装时生效；不指定则随机生成')
     parser.add_argument('--check',action='store_true',help='仅预检，不安装、不写配置、不重启任何服务')
+    parser.add_argument('--reset-password',action='store_true',help='为已有控制台重新生成管理密码（原密码失效）；全新安装总会生成')
     parser.add_argument('--result-json',action='store_true',help='每行输出一个 JSON 事件（供部署向导使用），最后一行包含控制台地址和初始密码')
     args=parser.parse_args(argv)
     global JSON_OUTPUT
@@ -354,7 +367,7 @@ def main(argv=None):
         with open('/run/lock/tg-bark-console-installer.lock','a') as lock:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise InstallError('另一个控制台安装任务正在运行。')
-            result=perform(args.host,port,backend,report,args.bark_port)
+            result=perform(args.host,port,backend,report,args.bark_port,args.reset_password)
         if JSON_OUTPUT:print(json.dumps({'event':'console_ready',**(result or {})},ensure_ascii=False),flush=True)
         return 0
     except InstallError as exc:

@@ -89,6 +89,8 @@ done
 owner=''
 if command -v ss >/dev/null 2>&1; then owner=$(ss -ltnpH 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1); fi
 printf 'owner80=%s\n' "$owner"
+if [ -e /var/lib/tg-bark-installer/state.json ] || [ -e /var/lib/tg-bark-console-installer/state.json ] || [ -e /opt/tg-bark-console/install_console.py ]; then printf 'ours=1\n'; else printf 'ours=0\n'; fi
+if [ -e /opt/tg-bark-console/app.py ]; then printf 'console=1\n'; else printf 'console=0\n'; fi
 if [ -e /opt/tg-bark-relay ] || [ -e /etc/tg-bark-relay ] || [ -e /etc/systemd/system/bark-server.service ] || [ -e /var/lib/bark-server ]; then printf 'existing=1\n'; else printf 'existing=0\n'; fi
 '''
 class SSH:
@@ -139,6 +141,16 @@ class SSH:
         except Exception: raise RemoteError('ssh_disconnected') from None
         finally: ch.close()
     @staticmethod
+    def redeploy(f):
+        return f.get('existing')=='1' and f.get('ours')=='1'
+    @classmethod
+    def existing_check(cls, f):
+        if f.get('existing')=='0':return {'name':'existing','ok':True,'message':'全新服务器：将安装 Bark、转发程序和网页控制台'}
+        if cls.redeploy(f):
+            what='更新已有控制台' if f.get('console')=='1' else '补装网页控制台'
+            return {'name':'existing','ok':True,'message':'检测到本项目之前的安装：保留 Bark、转发程序和 Telegram 登录，'+what+'，并重新生成管理员密码'}
+        return {'name':'existing','ok':False,'message':'已有不是本项目安装的 Bark / 转发服务，为避免覆盖已停止'}
+    @staticmethod
     def certificate_check(f):
         used={port for port,key in ((80,'port_0050'),(443,'port_01BB')) if f.get(key)!='free'}
         owner=f.get('owner80','').strip()[:32]
@@ -153,8 +165,8 @@ class SSH:
             {'name':'os','ok':system['ok'],'message':system['name']+('' if system['ok'] else '（支持：'+SUPPORTED_TEXT+'）')},
             {'name':'architecture','ok':f.get('machine') in BARK_ASSETS,'message':'x86_64 或 ARM64 架构'},
             {'name':'systemd','ok':systemd_version(f.get('systemd',''))>=MIN_SYSTEMD,'message':'systemd '+str(MIN_SYSTEMD)+' 或更高'},
-            self.certificate_check(f),
-            {'name':'existing','ok':f.get('existing')=='0','message':'没有已存在的 Bark / 转发服务'},
+            self.certificate_check(f) if not self.redeploy(f) else {'name':'ports','ok':True,'message':'沿用已有的证书和端口'},
+            self.existing_check(f),
             {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=600*1024,'message':'至少 600 MB 可用磁盘'}]
     def control(self, action, payload):
         text=self.capture(HELPER,{'action':action,'payload':payload},timeout=300 if action in ('save','activate','service') else 40)
@@ -196,7 +208,7 @@ class SSH:
         except Exception: raise RemoteError('upload_failed') from None
         finally: sftp.close()
         self.capture('command -v python3 >/dev/null 2>&1 || { if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1; else dnf -y install python3 >/dev/null 2>&1; fi; }',timeout=300)
-        command='/usr/bin/python3 -u -B '+shlex.quote(base+'/install_console.py')+' --host '+shlex.quote(self.host)+' --result-json'
+        command='/usr/bin/python3 -u -B '+shlex.quote(base+'/install_console.py')+' --host '+shlex.quote(self.host)+' --result-json --reset-password'
         ch=self.channel(command)
         buffer=b''; deadline=time.monotonic()+2400; result={}; failed=False
         try:
