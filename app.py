@@ -93,6 +93,32 @@ ERROR_TEXT.update(
 ERROR_TEXT.update({"fingerprint_required": "请先获取并核对服务器指纹，再输入密码连接。"})
 ERROR_TEXT.update(
     {
+        "account_invalid": "账号标识不正确。",
+        "account_not_found": "账号不存在或已被删除，请刷新页面。",
+        "account_limit": "账号数量已达上限。",
+        "account_protected": "原始账号不能删除。",
+        "label_invalid": "账号名称最多 20 个字，不能包含引号、反斜杠或换行。",
+    }
+)
+MAIN_ACCOUNT = "main"
+ACCOUNT_RE = re.compile(r"[a-z0-9]{1,16}")
+
+
+def account_of(request):
+    """Which Telegram account a /api/local request targets (?account=, default main)."""
+    value = request.query_params.get("account", MAIN_ACCOUNT)
+    if not ACCOUNT_RE.fullmatch(value):
+        raise APIError("account_invalid")
+    return value
+
+
+def local_scope(account):
+    # The main account keeps the historical "local" scope for login flows and tickets.
+    return "local" if account == MAIN_ACCOUNT else "local:" + account
+
+
+ERROR_TEXT.update(
+    {
         "request_invalid": "请求格式不正确，请核对填写内容后重试。",
         "telegram_login_failed": "Telegram 登录未完成，请检查连接后重试。",
         "phone_invalid": "Telegram 不接受这个手机号，请核对国家区号。",
@@ -261,6 +287,7 @@ def writable_settings(data):
         "all_message_group_ids",
         "quiet_mode",
         "monitor_enabled",
+        "account_label",
     }
     derived = {"api_hash_configured", "bark_key_configured"}
     if set(data) - allowed - derived:
@@ -305,7 +332,14 @@ def verify_password(password):
         raise APIError("admin_unavailable", 503) from None
 
 
-async def invoke_local(action, data):
+def local_request(action, data, account):
+    request = {"action": action, "payload": data}
+    if account != MAIN_ACCOUNT:
+        request["account"] = account
+    return request
+
+
+async def invoke_local(action, data, account=MAIN_ACCOUNT):
     writer = None
     try:
         reader, writer = await asyncio.wait_for(
@@ -313,7 +347,7 @@ async def invoke_local(action, data):
         )
         writer.write(b'{"mode":"control"}\n')
         writer.write(
-            (json.dumps({"action": action, "payload": data}, ensure_ascii=False) + "\n").encode()
+            (json.dumps(local_request(action, data, account), ensure_ascii=False) + "\n").encode()
         )
         await writer.drain()
         raw = await asyncio.wait_for(
@@ -570,7 +604,7 @@ async def session_status(request: Request):
         "deployments": [
             j.view() for j in JOBS.values() if s and j.owner == s.owner and not j.expired()
         ],
-        "telegram": flow_status(s, "local"),
+        "telegram": flow_status(s, local_scope(account_of(request))),
     }
 
 
@@ -622,43 +656,87 @@ async def logout(request: Request):
     return response
 
 
+@app.get("/api/local/accounts")
+async def local_accounts(request: Request):
+    session_for(request)
+    async with LOCAL_LOCK:
+        return helper_result(await invoke_local("accounts", {}))
+
+
+@app.post("/api/local/accounts")
+async def local_create_account(request: Request):
+    require_write(request)
+    data = await payload(request)
+    label = data.get("label")
+    if set(data) != {"label"} or not isinstance(label, str) or not 1 <= len(label.strip()) <= 20:
+        raise APIError("label_invalid")
+    async with LOCAL_LOCK:
+        return helper_result(await invoke_local("create_account", {"label": label.strip()}))
+
+
+@app.post("/api/local/accounts/delete")
+async def local_delete_account(request: Request):
+    s = require_write(request)
+    data = await payload(request)
+    ident = data.get("id")
+    if set(data) != {"id"} or not isinstance(ident, str) or not ACCOUNT_RE.fullmatch(ident):
+        raise APIError("account_invalid")
+    if ident == MAIN_ACCOUNT:
+        raise APIError("account_protected")
+    async with s.lock:
+        flow = s.flows.pop(local_scope(ident), None)
+        s.tickets.pop(local_scope(ident), None)
+        if flow:
+            with contextlib.suppress(Exception):
+                await close_flow(flow)
+        async with LOCAL_LOCK:
+            return helper_result(await invoke_local("delete_account", {"id": ident}))
+
+
 @app.get("/api/local/status")
 async def local_status(request: Request):
     session_for(request)
+    account = account_of(request)
     async with LOCAL_LOCK:
-        return helper_result(await invoke_local("status", {}))
+        return helper_result(await invoke_local("status", {}, account))
 
 
 @app.get("/api/local/chats")
 async def local_chats(request: Request):
     session_for(request)
+    account = account_of(request)
     async with LOCAL_LOCK:
-        return helper_result(await invoke_local("chats", {}))
+        return helper_result(await invoke_local("chats", {}, account))
 
 
 @app.post("/api/local/settings")
 async def local_settings(request: Request):
     require_write(request)
+    account = account_of(request)
     data = writable_settings(await payload(request))
     async with LOCAL_LOCK:
-        return helper_result(await invoke_local("save", data))
+        return helper_result(await invoke_local("save", data, account))
 
 
 @app.post("/api/local/test")
 async def local_test(request: Request):
     require_write(request)
+    account = account_of(request)
     async with LOCAL_LOCK:
-        return helper_result(await invoke_local("test", {}))
+        return helper_result(await invoke_local("test", {}, account))
 
 
 @app.post("/api/local/service")
 async def local_service(request: Request):
     require_write(request)
+    account = account_of(request)
     data = await payload(request)
     if data.get("operation") not in ("start", "stop", "restart"):
         raise APIError("invalid_request")
     async with LOCAL_LOCK:
-        return helper_result(await invoke_local("service", {"operation": data["operation"]}))
+        return helper_result(
+            await invoke_local("service", {"operation": data["operation"]}, account)
+        )
 
 
 def validate_login_start(data):
@@ -788,29 +866,33 @@ def activate_payload(s, scope, data):
 @app.post("/api/local/telegram/start")
 async def local_telegram_start(request: Request):
     s = require_write(request)
+    scope = local_scope(account_of(request))
     data = await payload(request)
     async with s.lock:
-        return await start_login(s, "local", data)
+        return await start_login(s, scope, data)
 
 
 @app.post("/api/local/telegram/submit")
 async def local_telegram_submit(request: Request):
     s = require_write(request)
+    scope = local_scope(account_of(request))
     data = await payload(request)
     async with s.lock:
-        return await submit_login(s, "local", data)
+        return await submit_login(s, scope, data)
 
 
 @app.post("/api/local/activate")
 async def local_activate(request: Request):
     s = require_write(request)
+    account = account_of(request)
+    scope = local_scope(account)
     data = await payload(request)
     async with s.lock:
-        value = activate_payload(s, "local", data)
+        value = activate_payload(s, scope, data)
         async with LOCAL_LOCK:
-            result = await invoke_local("activate", value)
+            result = await invoke_local("activate", value, account)
         if result.get("ok"):
-            s.tickets.pop("local", None)
+            s.tickets.pop(scope, None)
         return helper_result(result)
 
 

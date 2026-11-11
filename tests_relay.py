@@ -291,6 +291,15 @@ class QuietGate(RelayHarness):
             self.r.quiet_gate(time.time())
 
 
+class AccountLabel(unittest.TestCase):
+    def test_label_prefixes_title_and_group(self):
+        payload = {"title": "张三", "body": "hi", "group": "Telegram"}
+        self.assertEqual(relay.labelled(payload, ""), payload)
+        out = relay.labelled(payload, "工作号")
+        self.assertEqual((out["title"], out["group"]), ("【工作号】张三", "Telegram·工作号"))
+        self.assertEqual(payload["title"], "张三")
+
+
 class LinksAndPrivacy(RelayHarness):
     def test_deep_links(self):
         msg = SimpleNamespace(id=7, reply_to=None)

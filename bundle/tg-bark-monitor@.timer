@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Telegram to Bark health every minute (account %i)
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=tg-bark-monitor@%i.service
+
+[Install]
+WantedBy=timers.target

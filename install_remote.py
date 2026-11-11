@@ -24,6 +24,8 @@ class InstallError(Exception):
 
 RELAY_FILES=('relay.py','daemon.py','health.py','monitor.py')
 AGENT_FILES=('control.py','login_bridge.py')
+# The original account keeps the plain units; extra accounts use the @ templates.
+UNIT_FILES=('tg-bark-relay.service','tg-bark-monitor.service','tg-bark-monitor.timer','tg-bark-relay@.service','tg-bark-monitor@.service','tg-bark-monitor@.timer')
 def source_file(name):
  # Helpers live once at the repository root; bundle/ copies are only a legacy fallback.
  for candidate in (BASE/name,BASE/'bundle'/name):
@@ -244,7 +246,7 @@ def main():
   if not env.exists():
    atomic(env,'TG_API_ID=0\nTG_API_HASH=\nTG_SESSION=/var/lib/tg-bark-relay/telegram\nOUTBOX_PATH=/var/lib/tg-bark-relay/outbox.sqlite3\nBARK_URL='+url+'\nBARK_KEY=\nBARK_SOUND=tri_tone\nTG_USE_IPV6='+('1' if ':' in host else '0')+'\nTG_PRIVATE=1\nTG_CHANNELS=1\nTG_GROUP_ALL_MESSAGES=\'{}\'\nPYTHONDONTWRITEBYTECODE=1\nPYTHONUNBUFFERED=1\nMONITOR_NOTIFY=1\nTG_QUIET_MODE=drop\n')
   u=pwd.getpwnam('tg-bark');os.chown('/var/lib/tg-bark-relay',u.pw_uid,u.pw_gid)
-  for name in ('tg-bark-relay.service','tg-bark-monitor.service','tg-bark-monitor.timer'):
+  for name in UNIT_FILES:
    shutil.copy2(bundle/name,UNIT/name);(UNIT/name).chmod(0o644)
   # Alerts follow MONITOR_NOTIFY in relay.env (toggled from the console); drop the old override.
   Path(UNIT/'tg-bark-monitor.service.d/notifications.conf').unlink(missing_ok=True)

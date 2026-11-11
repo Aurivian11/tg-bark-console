@@ -270,4 +270,118 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual((status["release"], status["source"]), (None, None))
 
 
+
+class MultiAccountTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="console-accounts-tests-")
+        root = Path(self.temp.name)
+        self.patches = [patch.object(c, k, v) for k, v in {
+            "ENV": root / "etc/relay.env", "STATE": root / "state", "HEALTH": root / "run/health.json",
+            "UNIT": "tg-bark-relay.service", "MONITOR_TIMER": "tg-bark-monitor.timer",
+            "ACCOUNT": c.MAIN, "_MAIN_PATHS": None,
+            "ACCOUNT_ENV_DIR": root / "etc/accounts", "ACCOUNT_STATE_ROOT": root / "accounts",
+            "ACCOUNT_RUN_ROOT": root / "run/accounts", "MONITOR_STATE_ROOT": root / "monitor",
+            "AGENT_STATE": root / "agent"}.items()]
+        self.calls = []
+        self.patches += [
+            patch.object(c, "run_systemctl", side_effect=lambda *a, **k: self.calls.append(a) or SimpleNamespace(returncode=0, stdout="")),
+            patch.object(c, "service_info", return_value={"active": "inactive", "substate": "dead", "enabled": False, "pid": 0, "restarts": 0}),
+        ]
+        for p in self.patches:
+            p.start()
+        self.main_env = {"TG_API_ID": "123456", "TG_API_HASH": "0" * 32, "BARK_URL": "https://8.8.8.8",
+                         "BARK_KEY": "testkey123", "BARK_SOUND": "bell", "TG_QUIET_MODE": "defer"}
+        c.atomic_bytes(c.ENV, c.env_bytes(self.main_env))
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.temp.cleanup()
+
+    def create(self, label="工作号"):
+        return c.create_account({"label": label})
+
+    def test_create_copies_bark_settings_and_isolates_paths(self):
+        result = self.create()
+        ident = result["account"]
+        self.assertRegex(ident, r"^a[0-9a-f]{6}$")
+        self.assertEqual([a["id"] for a in result["accounts"]], ["main", ident])
+        env_file = c.ACCOUNT_ENV_DIR / (ident + ".env")
+        c.select_account(ident)
+        env = c.read_env()
+        self.assertEqual(c.ENV, env_file)
+        self.assertEqual((env["BARK_KEY"], env["BARK_SOUND"], env["TG_QUIET_MODE"]), ("testkey123", "bell", "defer"))
+        self.assertEqual((env["TG_ACCOUNT_LABEL"], env["TG_API_HASH"], env["MONITOR_NOTIFY"]), ("工作号", "", "1"))
+        self.assertEqual(env["TG_SESSION"], str(c.ACCOUNT_STATE_ROOT / ident / "telegram"))
+        self.assertEqual(env["TG_HEALTH_PATH"], str(c.ACCOUNT_RUN_ROOT / ident / "health.json"))
+        self.assertEqual((c.UNIT, c.MONITOR_TIMER), ("tg-bark-relay@%s.service" % ident, "tg-bark-monitor@%s.timer" % ident))
+
+    def test_switching_back_restores_main_paths(self):
+        main_paths = (c.ENV, c.STATE, c.HEALTH, c.UNIT, c.MONITOR_TIMER)
+        ident = self.create()["account"]
+        c.select_account(ident)
+        c.select_account(c.MAIN)
+        self.assertEqual((c.ENV, c.STATE, c.HEALTH, c.UNIT, c.MONITOR_TIMER), main_paths)
+        self.assertEqual(c.read_env()["BARK_KEY"], "testkey123")
+
+    def test_account_validation(self):
+        for bad in ("../x", "A1", "", "x" * 17, 5):
+            with self.assertRaises(c.ControlError):
+                c.select_account(bad)
+        with self.assertRaises(c.ControlError) as ctx:
+            c.select_account("a000000")
+        self.assertEqual(ctx.exception.code, "account_not_found")
+        for bad in ({"label": ""}, {"label": "x" * 21}, {"label": 'a"b'}, {"label": "ok", "x": 1}):
+            with self.assertRaises(c.ControlError):
+                c.create_account(bad)
+
+    def test_account_limit(self):
+        for i in range(c.MAX_ACCOUNTS - 1):
+            self.create("号%d" % i)
+        with self.assertRaises(c.ControlError) as ctx:
+            self.create("多余")
+        self.assertEqual(ctx.exception.code, "account_limit")
+
+    def test_dispatch_routes_requests_to_the_selected_account(self):
+        ident = self.create()["account"]
+        result = c.dispatch({"action": "status", "account": ident})
+        self.assertEqual(result["account"], ident)
+        self.assertEqual(result["settings"]["account_label"], "工作号")
+        self.assertEqual(c.dispatch({"action": "status"})["account"], c.MAIN)
+
+    def test_label_is_saved_per_account(self):
+        ident = self.create()["account"]
+        c.select_account(ident)
+        c.atomic_bytes(c.ENV, c.env_bytes(c.validate_settings({"account_label": "生活号"}, c.read_env())))
+        self.assertEqual(c.read_env()["TG_ACCOUNT_LABEL"], "生活号")
+        c.select_account(c.MAIN)
+        self.assertNotIn("TG_ACCOUNT_LABEL", c.read_env())
+
+    def test_delete_stops_units_logs_out_and_removes_files(self):
+        ident = self.create()["account"]
+        c.select_account(ident)
+        env = dict(c.read_env(), TG_API_ID="654321", TG_API_HASH="1" * 32)
+        c.atomic_bytes(c.ENV, c.env_bytes(env))
+        session = c.STATE / "telegram.session"
+        session.parent.mkdir(parents=True)
+        session.write_bytes(b"session")
+        (c.MONITOR_STATE_ROOT / ident).mkdir(parents=True)
+        c.select_account(c.MAIN)
+        with patch.object(c, "logout_session") as logout:
+            result = c.delete_account({"id": ident})
+        logout.assert_called_once_with(session, 654321, "1" * 32)
+        self.assertIn(("disable", "--now", "tg-bark-relay@%s.service" % ident), self.calls)
+        self.assertIn(("disable", "--now", "tg-bark-monitor@%s.timer" % ident), self.calls)
+        self.assertEqual([a["id"] for a in result["accounts"]], ["main"])
+        self.assertFalse((c.ACCOUNT_ENV_DIR / (ident + ".env")).exists())
+        self.assertFalse((c.ACCOUNT_STATE_ROOT / ident).exists())
+        self.assertFalse((c.MONITOR_STATE_ROOT / ident).exists())
+        self.assertEqual(c.read_env()["BARK_KEY"], "testkey123")
+
+    def test_main_account_cannot_be_deleted(self):
+        with self.assertRaises(c.ControlError) as ctx:
+            c.delete_account({"id": "main"})
+        self.assertEqual(ctx.exception.code, "account_protected")
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -2,8 +2,8 @@
 (() => {
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-const state = { csrf: '', authenticated: false, view: 'overview', status: null, settingsLoaded: false, chats: [], job: null, step: 1, poll: null, localTicket: null, remoteTicket: null, tg: {local: null, remote: null} };
-const defaults = {bark_url:'',sound:'tri_tone',channels_enabled:true,private_enabled:true,quiet_windows:[['00:00','00:10'],['08:00','08:10']],all_message_group_ids:[],quiet_mode:'drop',monitor_enabled:true};
+const state = { account: 'main', accounts: [], csrf: '', authenticated: false, view: 'overview', status: null, settingsLoaded: false, chats: [], job: null, step: 1, poll: null, localTicket: null, remoteTicket: null, tg: {local: null, remote: null} };
+const defaults = {account_label:'',bark_url:'',sound:'tri_tone',channels_enabled:true,private_enabled:true,quiet_windows:[['00:00','00:10'],['08:00','08:10']],all_message_group_ids:[],quiet_mode:'drop',monitor_enabled:true};
 const titles = {overview:'当前服务',deploy:'部署新服务器',settings:'通知设置'};
 let toastTimer;
 function text(id, value) { const element = document.getElementById(id); if (element) element.textContent = value == null ? '—' : String(value); }
@@ -11,6 +11,7 @@ function message(id, value, kind = '') { const element = document.getElementById
 function toast(value) { clearTimeout(toastTimer); text('toast',value); $('#toast').hidden=false; toastTimer=setTimeout(()=>{$('#toast').hidden=true;},4000); }
 function globalMessage(value, kind='') { const element=$('#global-message'); element.textContent=value; element.hidden=!value; element.className='global-message'+(kind?' '+kind:''); }
 function errorMessage(data) { if (typeof data?.error?.message==='string') return data.error.message; if (typeof data?.detail==='string') return data.detail; if (typeof data?.message==='string') return data.message; return '操作未完成，请检查配置后重试。'; }
+function accountUrl(path) {if(state.account==='main'||!/^\/api\/(?:local\/(?!accounts)|session$)/.test(path))return path;return path+(path.includes('?')?'&':'?')+'account='+encodeURIComponent(state.account);}
 async function api(path, options={}) {
  const {body, method=body===undefined?'GET':'POST'}=options;
  const longMutation=method==='POST'&&/^\/api\/(?:local|deployments\/[^/]+)\/(?:settings|activate|service)$/.test(path);
@@ -19,7 +20,7 @@ async function api(path, options={}) {
   const headers={'Accept':'application/json'};
   if(body!==undefined) headers['Content-Type']='application/json';
   if(method!=='GET' && state.csrf) headers['X-CSRF-Token']=state.csrf;
-  const response=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',signal:controller.signal});
+  const response=await fetch(accountUrl(path),{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',signal:controller.signal});
   let data; try {data=await response.json();} catch (_) {data={};}
   if(response.status===401 && path!=='/api/login') showLogin('登录已过期，请重新登录。');
   if(!response.ok || data.ok===false || data.event==='error') {const err=new Error(errorMessage(data));err.data=data;err.status=response.status;throw err;}
@@ -39,6 +40,7 @@ function showLogin(reason='') {
 async function enterApp(session) {
  state.authenticated=true;state.csrf=session.csrf||state.csrf;$('#login-screen').hidden=true;$('#app-shell').hidden=false;message('login-error','');
  route(location.hash.slice(1) || 'overview');
+ await loadAccounts();
  await Promise.allSettled([loadStatus(true),loadChats()]);
  if(session.telegram&&['code_required','password_required','authorized'].includes(session.telegram.event)) {
   telegramEvent('local',session.telegram);$('.account-details').open=true;
@@ -50,14 +52,16 @@ function route(view) {
  if(!titles[view]) view='overview';state.view=view;
  $$('.view').forEach(element=>{element.hidden=element.id!=='view-'+view;});
  $$('.nav-item').forEach(element=>element.classList.toggle('active',element.dataset.view===view));
- text('breadcrumb-title',titles[view]);
+ text('breadcrumb-title',titles[view]);$('#account-bar').hidden=view==='deploy';
  if(location.hash!=='#'+view) history.replaceState(null,'','#'+view);
  if(view==='overview' && state.authenticated) loadStatus().catch(()=>{});
 }
 function formatTime(value) { if(!value)return '暂无记录'; const date=new Date(Number(value)*1000); if(Number.isNaN(date.getTime()))return '—';return new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(date); }
 function duration(seconds) { if(!Number.isFinite(Number(seconds)))return '—';const s=Math.max(0,Number(seconds));if(s>=86400)return Math.floor(s/86400)+' 天 '+Math.floor(s%86400/3600)+' 小时';if(s>=3600)return Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分钟';return Math.floor(s/60)+' 分钟'; }
 function renderStatus(data, fill=false) {
+ if(data.account&&data.account!==state.account)return;
  state.status=data;const service=data.service||{},health=data.health||{},settings=data.settings||{};
+ const current=state.accounts.find(a=>a.id===(data.account||'main'));if(current){current.active=service.active;current.telegram_configured=!!data.telegram_configured;current.label=settings.account_label||'';renderAccounts();}
  const active=service.active==='active'||service.active===true;
  const badge=$('#service-badge');badge.textContent=active?'● 运行中':'● 已暂停 / 未启动';badge.className='badge '+(active?'success':'neutral');
  text('current-host',location.hostname.replace(/^\[|\]$/g,''));
@@ -77,7 +81,8 @@ function renderStatus(data, fill=false) {
 async function loadStatus(fill=false) {try{const result=await api('/api/local/status');renderStatus(result,fill);globalMessage('');return result;}catch(err){globalMessage(err.message);throw err;} }
 async function loadChats() {try{const result=await api('/api/local/chats');state.chats=(result.chats||[]).filter(chat=>Number(chat.id)<0);renderChats('local',state.chats);}catch(_){/* Manual IDs remain available. */} }
 function settingsMarkup(scope) {
- return '<h3 class="settings-section-title">Bark 接收设备</h3><p class="settings-section-description">填入接收手机生成的地址和推送 Key。</p>'+
+ return '<h3 class="settings-section-title">账号名称</h3><label class="field">显示在通知标题中，例如【工作号】；只有一个账号时可以留空<input name="account_label" maxlength="20" autocomplete="off" placeholder="例如 工作号"></label>'+
+ '<h3 class="settings-section-title">Bark 接收设备</h3><p class="settings-section-description">填入接收手机生成的地址和推送 Key。</p>'+
  '<label class="field">Bark 服务器地址<input name="bark_url" type="url" required placeholder="https://你的服务器地址" autocomplete="off" spellcheck="false" maxlength="300"></label>'+
  '<label class="field">推送 Key 或完整链接<input name="bark_key" type="password" autocomplete="off" placeholder="'+(scope==='local'?'留空保留现有 Key':'粘贴手机 Bark 生成的推送链接或 Key')+'" maxlength="512"><small>'+(scope==='local'?'密钥已保存时不会回显。':'先在手机 Bark 的服务器列表中添加上方地址。')+'</small></label>'+
  '<label class="field">提示音名称<input name="sound" list="'+scope+'-sounds" value="tri_tone" required pattern="(?:[A-Za-z0-9_]|-){1,64}" maxlength="64"><datalist id="'+scope+'-sounds"><option value="tri_tone">三全音</option><option value="bell">铃声</option><option value="default">默认</option></datalist><small>自定义提示音需要先导入手机 Bark；三全音使用 tri_tone。</small></label>'+
@@ -87,7 +92,7 @@ function settingsMarkup(scope) {
  '<h3 class="settings-section-title">指定群 · 全部新消息</h3><p class="settings-section-description">从已缓存聊天中选择，或填写群 ID；规则仅对群组生效，不补发历史消息。</p>'+
  '<div class="group-selector" id="'+scope+'-group-selector"></div><label class="field">群 ID（每行一个，也可用逗号分隔）<textarea name="all_message_group_ids" rows="2" placeholder="例如 -123456789" spellcheck="false"></textarea></label>'+
  '<h3 class="settings-section-title">安静时段</h3><p class="settings-section-description">使用北京时间；结束时间可填 24:00，表示当天结束。</p><div class="quiet-controls" id="'+scope+'-quiet-rows"></div><button type="button" class="text-button quiet-add" data-quiet-add="'+scope+'">＋ 添加时段</button>'+
- '<label class="field" style="margin-top:16px">安静时段内收到的消息<select name="quiet_mode"><option value="drop">直接跳过，结束后不补发</option><option value="defer">暂存，安静时段结束后补发</option></select><small>补发只针对 24 小时内的消息。</small></label>'+
+ '<label class="field field-gap">安静时段内收到的消息<select name="quiet_mode"><option value="drop">直接跳过，结束后不补发</option><option value="defer">暂存，安静时段结束后补发</option></select><small>补发只针对 24 小时内的消息。</small></label>'+
  '<h3 class="settings-section-title">故障提醒</h3>'+
  '<div class="toggle-row"><div class="toggle-copy"><strong>故障与恢复提醒</strong><p>转发服务连续两次检查异常时通过 Bark 提醒，恢复后再通知一次。</p></div><label class="switch"><input name="monitor_enabled" type="checkbox" checked aria-label="开启故障与恢复提醒"><span></span></label></div>';
 }
@@ -101,7 +106,7 @@ function addQuiet(scope,pair=['00:00','00:10']) {
 }
 function fillSettings(scope,settings={}) {
  const f=$('#'+scope+'-settings'),s={...defaults,...settings};
- f.elements.bark_url.value=s.bark_url||'';f.elements.bark_key.value='';f.elements.bark_key.required=scope==='remote'&&!s.bark_key_configured;f.elements.bark_key.placeholder=s.bark_key_configured?'已配置，留空保留现有 Key':'粘贴手机 Bark 的推送链接或 Key';
+ f.elements.account_label.value=s.account_label||'';f.elements.bark_url.value=s.bark_url||'';f.elements.bark_key.value='';f.elements.bark_key.required=scope==='remote'&&!s.bark_key_configured;f.elements.bark_key.placeholder=s.bark_key_configured?'已配置，留空保留现有 Key':'粘贴手机 Bark 的推送链接或 Key';
  f.elements.sound.value=s.sound||'tri_tone';f.elements.channels_enabled.checked=s.channels_enabled!==false;f.elements.private_enabled.checked=s.private_enabled!==false;f.elements.monitor_enabled.checked=s.monitor_enabled!==false;f.elements.quiet_mode.value=s.quiet_mode==='defer'?'defer':'drop';f.elements.all_message_group_ids.value=(s.all_message_group_ids||[]).join('\n');
  $('#'+scope+'-quiet-rows').replaceChildren();(s.quiet_windows||[]).forEach(pair=>addQuiet(scope,pair));
  if(scope==='local')renderChats(scope,state.chats);
@@ -117,7 +122,7 @@ function readSettings(scope) {
  if(/^https:\/\//i.test(bark_key)){let parsed;try{parsed=new URL(bark_key);}catch(_){throw new Error('Bark 推送链接格式不正确。');}const parts=parsed.pathname.split('/').filter(Boolean);if(!parts.length||parsed.username||parsed.password||parsed.search||parsed.hash)throw new Error('请粘贴不含额外参数的 Bark 推送链接。');bark_url=parsed.origin;bark_key=decodeURIComponent(parts[0]);f.elements.bark_url.value=bark_url;}
  let url;try{url=new URL(bark_url);}catch(_){throw new Error('请填写完整的 HTTPS Bark 地址。');}if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash)throw new Error('Bark 地址必须是没有附加参数的 HTTPS 地址。');
  const quiet_windows=$$('.quiet-window',$('#'+scope+'-quiet-rows')).map(row=>{const inputs=$$('input',row);if(!inputs[0].value||!inputs[1].value)throw new Error('请填写安静时段的开始和结束时间。');if(inputs[0].value===inputs[1].value)throw new Error('安静时段的开始和结束时间不能相同。');return [inputs[0].value,inputs[1].value];});
- return {bark_url,bark_key,sound:f.elements.sound.value.trim(),channels_enabled:f.elements.channels_enabled.checked,private_enabled:f.elements.private_enabled.checked,monitor_enabled:f.elements.monitor_enabled.checked,quiet_mode:f.elements.quiet_mode.value,quiet_windows,all_message_group_ids:readGroupIds(f.elements.all_message_group_ids.value)};
+ return {account_label:f.elements.account_label.value.trim(),bark_url,bark_key,sound:f.elements.sound.value.trim(),channels_enabled:f.elements.channels_enabled.checked,private_enabled:f.elements.private_enabled.checked,monitor_enabled:f.elements.monitor_enabled.checked,quiet_mode:f.elements.quiet_mode.value,quiet_windows,all_message_group_ids:readGroupIds(f.elements.all_message_group_ids.value)};
 }
 function telegramMarkup(scope) {
  return '<form id="'+scope+'-tg-start" class="telegram-start-form"><div class="form-grid"><label class="field">App API ID<input name="api_id" type="number" min="1" required placeholder="数字 API ID" autocomplete="off"></label><label class="field">App API Hash<input name="api_hash" type="password" required placeholder="填写 API Hash" autocomplete="off" maxlength="128"></label><label class="field wide">Telegram 手机号<input name="phone" type="tel" required placeholder="+国家区号 手机号" autocomplete="off" maxlength="32"></label></div><p class="field-helper muted">API 信息可在 <a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">my.telegram.org</a> 获取。</p><div id="'+scope+'-tg-start-message" class="form-message" role="status"></div><button class="button primary" type="submit">发送登录验证码</button></form>'+
@@ -217,3 +222,15 @@ $('#retry-connect-button').addEventListener('click',event=>busy(event.currentTar
 setInterval(()=>{if(state.authenticated&&state.view==='overview'&&!document.hidden)loadStatus().catch(()=>{});},15000);
 api('/api/session').then(session=>{if(session.authenticated)enterApp(session);else{state.csrf=session.csrf||'';showLogin();}}).catch(err=>showLogin(err.message));
 })();
+function accountName(a) {return a.label||(a.id==='main'?'主账号':'账号 '+a.id);}
+function renderAccounts() {
+ const select=$('#account-select');select.replaceChildren();
+ if(!state.accounts.some(a=>a.id===state.account))state.account='main';
+ state.accounts.forEach(a=>{const option=document.createElement('option');option.value=a.id;option.textContent=accountName(a)+' · '+(a.active==='active'?'运行中':a.telegram_configured?'已暂停':'未登录');select.append(option);});
+ select.value=state.account;$('#account-delete').hidden=state.account==='main';
+}
+async function loadAccounts() {try{const result=await api('/api/local/accounts');state.accounts=result.accounts||[];}catch(_){if(!state.accounts.length)state.accounts=[{id:'main',label:'',active:'unknown'}];}renderAccounts();}
+async function switchAccount(id) {state.account=id;state.settingsLoaded=false;state.chats=[];resetTelegram('local');renderAccounts();await Promise.allSettled([loadStatus(true),loadChats()]);}
+$('#account-select').addEventListener('change',event=>{switchAccount(event.currentTarget.value).catch(()=>{});});
+$('#account-add').addEventListener('click',event=>busy(event.currentTarget,async()=>{const label=(prompt('给新账号起个名字（会显示在通知标题里，最多 20 个字）：')||'').trim();if(!label)return;try{const result=await api('/api/local/accounts',{body:{label}});state.accounts=result.accounts||state.accounts;await switchAccount(result.account);route('settings');$('.account-details').open=true;toast('已添加账号“'+label+'”，请在下方登录 Telegram。');}catch(err){toast(err.message);}}));
+$('#account-delete').addEventListener('click',event=>busy(event.currentTarget,async()=>{const account=state.accounts.find(a=>a.id===state.account);if(!account||account.id==='main')return;if(!confirm('删除账号“'+accountName(account)+'”？\n将停止它的转发，注销服务器上的这个 Telegram 登录，并删除它的配置和消息队列。此操作无法撤销。'))return;try{const result=await api('/api/local/accounts/delete',{body:{id:account.id}});state.accounts=result.accounts||[];await switchAccount('main');toast('账号已删除。');}catch(err){toast(err.message);}}));

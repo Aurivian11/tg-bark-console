@@ -1,5 +1,5 @@
 """Fixed root-side operations for the private Telegram/Bark console."""
-import contextlib, fcntl, hashlib, ipaddress, json, math, os, pwd, re, shlex, shutil, socket, sqlite3, stat, subprocess, sys, tempfile, time
+import contextlib, fcntl, hashlib, ipaddress, secrets, json, math, os, pwd, re, shlex, shutil, socket, sqlite3, stat, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +13,18 @@ UNIT = 'tg-bark-relay.service'
 TZ = ZoneInfo('Asia/Shanghai')
 DEFAULT_WINDOWS = [[0,10],[480,490]]
 MAX_INPUT = 32768
+# Multi-account: the original account ("main") keeps its legacy paths and units; every
+# additional account runs as tg-bark-relay@<id>.service with its own env, state and health.
+MAIN = 'main'
+ACCOUNT_RE = re.compile(r'[a-z0-9]{1,16}')
+ACCOUNT_ENV_DIR = Path('/etc/tg-bark-relay/accounts')
+ACCOUNT_STATE_ROOT = Path('/var/lib/tg-bark-relay-accounts')
+ACCOUNT_RUN_ROOT = Path('/run/tg-bark-relay-accounts')
+MONITOR_STATE_ROOT = Path('/var/lib/tg-bark-monitor')
+MONITOR_TIMER = 'tg-bark-monitor.timer'
+MAX_ACCOUNTS = 8
+ACCOUNT = MAIN
+_MAIN_PATHS = None
 class ControlError(Exception):
     def __init__(self, code, message):
         self.code, self.message = code, message
@@ -58,6 +70,27 @@ def env_bytes(values):
         value=value.replace('\\','\\\\').replace('"','\\"')
         lines.append(key+'="'+value+'"')
     return ('\n'.join(lines)+'\n').encode()
+def valid_account(value):
+    if value is None:return MAIN
+    if not isinstance(value,str) or not ACCOUNT_RE.fullmatch(value):fail('account_invalid','账号标识不正确。')
+    return value
+def account_env_path(account):return ACCOUNT_ENV_DIR/(account+'.env')
+def account_exists(account):
+    path=account_env_path(account)
+    return account==MAIN or (path.is_file() and not path.is_symlink())
+def select_account(account,must_exist=True):
+    """control.py serves one request per process, so the selected account's paths are module state."""
+    global ACCOUNT,ENV,STATE,HEALTH,UNIT,MONITOR_TIMER,_MAIN_PATHS
+    account=valid_account(account)
+    if ACCOUNT==MAIN:_MAIN_PATHS=(ENV,STATE,HEALTH,UNIT,MONITOR_TIMER)
+    if account==MAIN:
+        if _MAIN_PATHS:ENV,STATE,HEALTH,UNIT,MONITOR_TIMER=_MAIN_PATHS
+    else:
+        if must_exist and not account_exists(account):fail('account_not_found','账号不存在或已被删除。')
+        ENV=account_env_path(account);STATE=ACCOUNT_STATE_ROOT/account;HEALTH=ACCOUNT_RUN_ROOT/account/'health.json'
+        UNIT='tg-bark-relay@'+account+'.service';MONITOR_TIMER='tg-bark-monitor@'+account+'.timer'
+    ACCOUNT=account
+    return account
 def run_systemctl(*args,timeout=45):
     try:return subprocess.run(['systemctl',*args],capture_output=True,text=True,timeout=timeout)
     except (OSError,subprocess.TimeoutExpired):fail('service_timeout','服务操作超时，请查看状态后重试。')
@@ -116,8 +149,11 @@ def quiet_mode_of(env):
     mode=env.get('TG_QUIET_MODE','drop')
     return mode if mode in ('drop','defer') else 'drop'
 def monitor_enabled(env):return env.get('MONITOR_NOTIFY','1')=='1'
+def label_of(value):
+    if not isinstance(value,str) or len(value.strip())>20 or any(ch in value for ch in '\r\n\0"\\'):fail('label_invalid','账号名称最多 20 个字，不能包含引号、反斜杠或换行。')
+    return value.strip()
 def settings_view(env):
-    return {'api_id':int(env.get('TG_API_ID','0') or 0),'api_hash_configured':bool(env.get('TG_API_HASH')),'bark_url':env.get('BARK_URL',''),'bark_key_configured':bool(env.get('BARK_KEY')),'sound':env.get('BARK_SOUND','tri_tone'),'channels_enabled':env.get('TG_CHANNELS','1')!='0','private_enabled':env.get('TG_PRIVATE','1')!='0','quiet_windows':[[hhmm(a),hhmm(b)] for a,b in windows_of(env)],'all_message_group_ids':sorted(group_rules(env)),'quiet_mode':quiet_mode_of(env),'monitor_enabled':monitor_enabled(env)}
+    return {'api_id':int(env.get('TG_API_ID','0') or 0),'api_hash_configured':bool(env.get('TG_API_HASH')),'bark_url':env.get('BARK_URL',''),'bark_key_configured':bool(env.get('BARK_KEY')),'sound':env.get('BARK_SOUND','tri_tone'),'channels_enabled':env.get('TG_CHANNELS','1')!='0','private_enabled':env.get('TG_PRIVATE','1')!='0','quiet_windows':[[hhmm(a),hhmm(b)] for a,b in windows_of(env)],'all_message_group_ids':sorted(group_rules(env)),'quiet_mode':quiet_mode_of(env),'monitor_enabled':monitor_enabled(env),'account_label':env.get('TG_ACCOUNT_LABEL','')}
 def session_configured():
     path=STATE/'telegram.session'
     if not path.is_file():return False
@@ -155,7 +191,7 @@ def status():
             keys=('updated','uptime','rpc_status','rpc_failures','worker_alive','queue_pending','dead_total','delivery_failed','last_delivery_success_at','queue_oldest_ready_age')
             health={k:raw.get(k) for k in keys};health['age_seconds']=max(0,round(time.time()-raw.get('updated',0),1))
     except (OSError,ValueError,TypeError):pass
-    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':monitor_enabled(env),'deployment':code_status()}
+    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':monitor_enabled(env),'deployment':code_status(),'account':ACCOUNT}
 def chats():
     path=STATE/'telegram.session'
     if not path.exists():return {'ok':True,'chats':[]}
@@ -165,8 +201,9 @@ def chats():
     except sqlite3.Error:fail('chats_unavailable','暂时无法读取聊天列表，请稍后重试。')
 def validate_settings(payload,env):
     if not isinstance(payload,dict):fail('settings_invalid','配置必须是对象。')
-    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids','quiet_mode','monitor_enabled'}
+    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids','quiet_mode','monitor_enabled','account_label'}
     if set(payload)-allowed:fail('settings_invalid','配置含不支持的字段。')
+    if 'account_label' in payload:values_label=label_of(payload['account_label'])
     values=dict(env)
     if payload.get('api_id') not in (None,''):
         try:ident=int(payload['api_id'])
@@ -197,6 +234,7 @@ def validate_settings(payload,env):
             if a==b:fail('quiet_invalid','开始和结束时间不能相同。')
             result.append([a,b])
         values['TG_QUIET_WINDOWS']=json.dumps(result,separators=(',',':'))
+    if 'account_label' in payload:values['TG_ACCOUNT_LABEL']=values_label
     if 'quiet_mode' in payload:
         if payload['quiet_mode'] not in ('drop','defer'):fail('quiet_invalid','安静时段处理方式只能是跳过或补发。')
         values['TG_QUIET_MODE']=payload['quiet_mode']
@@ -209,7 +247,7 @@ def validate_settings(payload,env):
             result[str(value)]=old.get(value,now)
         values['TG_GROUP_ALL_MESSAGES']=json.dumps(result,separators=(',',':'))
     values.setdefault('MONITOR_NOTIFY','1')
-    values.update(TG_SESSION=str(STATE/'telegram'),OUTBOX_PATH=str(STATE/'outbox.sqlite3'),PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1')
+    values.update(TG_SESSION=str(STATE/'telegram'),OUTBOX_PATH=str(STATE/'outbox.sqlite3'),TG_HEALTH_PATH=str(HEALTH),PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1')
     windows_of(values)
     return values
 def require_ready(env):
@@ -254,7 +292,8 @@ def send_test():
     env=read_env();url=public_url(env.get('BARK_URL',''));key=env.get('BARK_KEY','')
     if not key:fail('bark_missing','请先保存 Bark Key。')
     if quiet_now(env):return {'ok':True,'accepted':False,'skipped':'quiet_hours'}
-    body={'device_key':key,'title':'通知配置测试','body':'网页配置测试 · '+datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'),'sound':env.get('BARK_SOUND','tri_tone'),'level':'active','group':'tg-bark-test','url':'tg://chats'}
+    label=env.get('TG_ACCOUNT_LABEL','')
+    body={'device_key':key,'title':('【'+label+'】' if label else '')+'通知配置测试','body':'网页配置测试 · '+datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'),'sound':env.get('BARK_SOUND','tri_tone'),'level':'active','group':'tg-bark-test','url':'tg://chats'}
     req=urllib.request.Request(url+'/push',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'},method='POST')
     try:
         opener=urllib.request.build_opener(NoRedirect,urllib.request.ProxyHandler({}))
@@ -305,6 +344,7 @@ def activate(payload):
         if STATE.exists():
             if STATE.is_symlink():fail('unsafe_path','通知数据目录不符合安全要求。')
             os.replace(STATE,backup/'state');state_moved=True
+        if ACCOUNT!=MAIN:ACCOUNT_STATE_ROOT.mkdir(mode=0o755,parents=True,exist_ok=True);ACCOUNT_STATE_ROOT.chmod(0o755)
         STATE.mkdir(mode=0o700,parents=True);new_state=True;os.chown(STATE,user.pw_uid,user.pw_gid)
         dst=STATE/'telegram.session';shutil.copy2(directory/'telegram.session',dst);dst.chmod(0o600);os.chown(dst,user.pw_uid,user.pw_gid)
         outbox=STATE/'outbox.sqlite3'
@@ -321,7 +361,7 @@ def activate(payload):
         if before['active']=='active':run_systemctl(*service_args('start'))
         raise
     run_systemctl('enable',UNIT,timeout=10)
-    run_systemctl('enable','--now','tg-bark-monitor.timer',timeout=10)
+    run_systemctl('enable','--now',MONITOR_TIMER,timeout=10)
     shutil.rmtree(directory)
     retire_backup(backup,old_env)
     return {'ok':True,'status':status()}
@@ -359,6 +399,50 @@ def retire_backup(backup,old_env):
             logout_session(old,int(api_id),api_hash)
     finally:
         shutil.rmtree(backup,ignore_errors=True)
+def account_ids():
+    ids=[MAIN]
+    if ACCOUNT_ENV_DIR.is_dir():
+        ids+=sorted(p.stem for p in ACCOUNT_ENV_DIR.glob('*.env') if ACCOUNT_RE.fullmatch(p.stem) and p.stem!=MAIN and p.is_file() and not p.is_symlink())
+    return ids
+def list_accounts():
+    out=[]
+    for ident in account_ids():
+        select_account(ident);env=read_env();svc=service_info()
+        out.append({'id':ident,'label':env.get('TG_ACCOUNT_LABEL',''),'active':svc['active'],'telegram_configured':session_configured(),'monitor_enabled':monitor_enabled(env)})
+    select_account(MAIN)
+    return out
+def create_account(payload):
+    if not isinstance(payload,dict) or set(payload)!={'label'}:fail('request_invalid','请求格式不正确。')
+    label=label_of(payload['label'])
+    if not label:fail('label_invalid','请填写账号名称。')
+    if len(account_ids())>=MAX_ACCOUNTS:fail('account_limit','最多只能添加 '+str(MAX_ACCOUNTS)+' 个账号。')
+    select_account(MAIN);main_env=read_env()
+    ident=next((x for x in ('a'+secrets.token_hex(3) for _ in range(50)) if not account_exists(x)),None)
+    if ident is None:fail('account_limit','暂时无法创建账号，请重试。')
+    # Same phone by default: reuse the main account's Bark and quiet-hour settings.
+    base={k:main_env[k] for k in ('BARK_URL','BARK_KEY','BARK_SOUND','TG_QUIET_WINDOWS','TG_QUIET_MODE','TG_USE_IPV6') if main_env.get(k)}
+    base.update(TG_API_ID='0',TG_API_HASH='',TG_PRIVATE='1',TG_CHANNELS='1',TG_GROUP_ALL_MESSAGES='{}',MONITOR_NOTIFY='1')
+    ACCOUNT_ENV_DIR.mkdir(mode=0o700,parents=True,exist_ok=True);ACCOUNT_ENV_DIR.chmod(0o700)
+    ACCOUNT_STATE_ROOT.mkdir(mode=0o755,parents=True,exist_ok=True);ACCOUNT_STATE_ROOT.chmod(0o755)
+    select_account(ident,must_exist=False)
+    atomic_bytes(ENV,env_bytes(validate_settings({'account_label':label},base)))
+    return {'ok':True,'account':ident,'accounts':list_accounts()}
+def delete_account(payload):
+    if not isinstance(payload,dict) or set(payload)!={'id'}:fail('request_invalid','请求格式不正确。')
+    ident=valid_account(payload['id'])
+    if ident==MAIN:fail('account_protected','原始账号不能删除。')
+    select_account(ident);env=read_env()
+    run_systemctl('disable','--now',MONITOR_TIMER,timeout=30)
+    if run_systemctl('disable','--now',UNIT,timeout=60).returncode!=0 and service_info()['active']=='active':fail('service_failed','无法停止该账号的转发服务，请稍后重试。')
+    session=STATE/'telegram.session';api_id=str(env.get('TG_API_ID',''));api_hash=env.get('TG_API_HASH','')
+    if session.is_file() and not session.is_symlink() and re.fullmatch(r'\d{1,10}',api_id) and int(api_id)>0 and re.fullmatch(r'[0-9a-fA-F]{32}',api_hash):
+        logout_session(session,int(api_id),api_hash)
+    if STATE.is_dir() and not STATE.is_symlink():shutil.rmtree(STATE,ignore_errors=True)
+    monitor_state=MONITOR_STATE_ROOT/ident
+    if monitor_state.is_dir() and not monitor_state.is_symlink():shutil.rmtree(monitor_state,ignore_errors=True)
+    ENV.unlink(missing_ok=True)
+    run_systemctl('reset-failed',UNIT,timeout=10)
+    return {'ok':True,'accounts':list_accounts()}
 @contextlib.contextmanager
 def control_lock():
     private_dir(LOCK.parent)
@@ -368,8 +452,12 @@ def control_lock():
         except BlockingIOError:fail('busy','另一项配置操作正在进行，请稍后重试。')
         yield
 def dispatch(request):
-    if not isinstance(request,dict) or set(request)-{'action','payload'}:fail('request_invalid','请求格式不正确。')
+    if not isinstance(request,dict) or set(request)-{'action','payload','account'}:fail('request_invalid','请求格式不正确。')
     action=request.get('action');payload=request.get('payload',{})
+    if action=='accounts':return {'ok':True,'accounts':list_accounts()}
+    if action in ('create_account','delete_account'):
+        with control_lock():return create_account(payload) if action=='create_account' else delete_account(payload)
+    select_account(request.get('account'))
     if action=='status':return status()
     if action=='chats':return chats()
     if action not in ('save','test','service','activate'):fail('action_invalid','不支持此操作。')

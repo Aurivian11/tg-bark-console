@@ -43,7 +43,18 @@ def config():
         "ignore_users": {int(x) for x in os.getenv(
             "TG_IGNORE_USER_IDS", "777000,42777").split(",") if x.strip()},
         "quiet_mode": quiet_mode(os.getenv("TG_QUIET_MODE", "drop")),
+        "account_label": os.getenv("TG_ACCOUNT_LABEL", "").strip()[:20],
     }
+
+
+def labelled(payload, label):
+    """Prefix the title and group with the account label so several accounts stay distinguishable."""
+    if not label:
+        return payload
+    payload = dict(payload)
+    payload["title"] = clipped("【" + label + "】" + str(payload.get("title", "")), 240)
+    payload["group"] = "Telegram·" + label
+    return payload
 
 
 def quiet_mode(value):
@@ -777,7 +788,7 @@ class Relay:
             "group": "Telegram",
             "url": self.deep_link(message, chat),
         }
-        return payload, channel
+        return labelled(payload, self.c.get("account_label", "")), channel
 
     def quiet_gate(self, source_date=None):
         """Drop mode suppresses quiet-hour messages; defer mode reschedules them."""

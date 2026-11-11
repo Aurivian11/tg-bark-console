@@ -60,8 +60,19 @@ async def control(reader, writer):
     value = json.loads(raw)
     if (
         not isinstance(value, dict)
-        or set(value) - {"action", "payload"}
-        or value.get("action") not in ("status", "chats", "save", "test", "service", "activate")
+        or set(value) - {"action", "payload", "account"}
+        or value.get("action")
+        not in (
+            "status",
+            "chats",
+            "save",
+            "test",
+            "service",
+            "activate",
+            "accounts",
+            "create_account",
+            "delete_account",
+        )
     ):
         raise ValueError()
     p = await spawn("control.py")

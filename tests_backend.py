@@ -61,7 +61,7 @@ class FakeLogin(console.LocalLogin):
         return {'event': 'authorized', 'ticket': 'ab' * 16}
 
 
-async def fake_helper(action, payload):
+async def fake_helper(action, payload, account='main'):
     return {'ok': True, 'settings': {'api_id': 1, 'api_hash': 'hidden',
                                    'bark_key': 'hidden'}, 'action': action}
 
@@ -237,6 +237,39 @@ class ConsoleTests(unittest.IsolatedAsyncioTestCase):
             json={'host': '8.8.4.4', 'port': 22, 'password': 'synthetic-ssh-password',
                   'fingerprint': 'SHA256:someone-else'})
         self.assertEqual(response.json()['error']['code'], 'fingerprint_mismatch')
+    async def test_local_requests_carry_the_selected_account(self):
+        headers = await self.login()
+        seen = []
+        async def recording(action, payload, account="main"):
+            seen.append((action, account, payload))
+            return {"ok": True, "action": action}
+        with patch.object(console, "invoke_local", recording):
+            self.assertEqual((await self.client.get("/api/local/status?account=a1b2c3")).status_code, 200)
+            await self.client.post("/api/local/settings?account=a1b2c3", headers=headers, json={"account_label": "x"})
+            await self.client.post("/api/local/accounts", headers=headers, json={"label": " 工作号 "})
+            response = await self.client.get("/api/local/status?account=../etc")
+            self.assertEqual(response.json()["error"]["code"], "account_invalid")
+            response = await self.client.post("/api/local/accounts/delete", headers=headers, json={"id": "main"})
+            self.assertEqual(response.json()["error"]["code"], "account_protected")
+            await self.client.post("/api/local/accounts/delete", headers=headers, json={"id": "a1b2c3"})
+        self.assertEqual(seen[0][:2], ("status", "a1b2c3"))
+        self.assertEqual(seen[1][:2], ("save", "a1b2c3"))
+        self.assertEqual(seen[2], ("create_account", "main", {"label": "工作号"}))
+        self.assertEqual(seen[3], ("delete_account", "main", {"id": "a1b2c3"}))
+        self.assertEqual(len(seen), 4)
+
+    async def test_login_tickets_are_bound_to_one_account(self):
+        headers = await self.login()
+        owner = self.owner(headers)
+        owner.tickets["local:a1b2c3"] = ("c" * 32, time.monotonic() + 100)
+        response = await self.client.post("/api/local/activate", headers=headers,
+                                          json={"ticket": "c" * 32, "settings": {}})
+        self.assertEqual(response.status_code, 403)
+        response = await self.client.post("/api/local/activate?account=a1b2c3", headers=headers,
+                                          json={"ticket": "c" * 32, "settings": {}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("local:a1b2c3", owner.tickets)
+
     async def test_retry_install_reuses_id(self):
         headers = await self.login()
         job_id = await self.new_job(headers)
@@ -560,6 +593,13 @@ class ReviewFixTests(unittest.TestCase):
             self.assertTrue(remote.BARK_URL_RE.fullmatch(good), good)
         for bad in ('http://203.0.113.9:21345', 'https://evil.example:21345', 'https://203.0.113.9:21345/path'):
             self.assertFalse(remote.BARK_URL_RE.fullmatch(bad), bad)
+
+    def test_account_scope_helpers(self):
+        self.assertEqual(console.local_scope("main"), "local")
+        self.assertEqual(console.local_scope("a1b2c3"), "local:a1b2c3")
+        self.assertEqual(console.local_request("status", {}, "main"), {"action": "status", "payload": {}})
+        self.assertEqual(console.local_request("status", {}, "a1b2c3")["account"], "a1b2c3")
+        self.assertIn("account_label", console.writable_settings({"account_label": "x"}))
 
     def test_new_settings_fields_are_writable(self):
         data = console.writable_settings({"monitor_enabled": True, "quiet_mode": "defer"})

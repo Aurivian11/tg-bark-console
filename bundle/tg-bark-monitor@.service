@@ -1,0 +1,24 @@
+[Unit]
+Description=Telegram to Bark health monitor (account %i)
+Wants=network-online.target
+After=network-online.target bark-server.service tg-bark-relay@%i.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/tg-bark-relay
+EnvironmentFile=/etc/tg-bark-relay/accounts/%i.env
+Environment=MONITOR_UNIT=tg-bark-relay@%i.service MONITOR_STATE_DIR=/var/lib/tg-bark-monitor/%i TG_HEALTH_PATH=/run/tg-bark-relay-accounts/%i/health.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/tg-bark-relay/venv/bin/python -B /opt/tg-bark-relay/monitor.py
+StateDirectory=tg-bark-monitor/%i
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=45
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tg-bark-monitor/%i
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

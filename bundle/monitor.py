@@ -12,9 +12,9 @@ import aiohttp
 from health import atomic_json
 from relay import config, send_bark
 
-UNIT = "tg-bark-relay.service"
-HEALTH = Path("/run/tg-bark-relay/health.json")
-STATE_DIR = Path("/var/lib/tg-bark-monitor")
+UNIT = os.environ.get("MONITOR_UNIT", "tg-bark-relay.service")
+HEALTH = Path(os.environ.get("TG_HEALTH_PATH", "/run/tg-bark-relay/health.json"))
+STATE_DIR = Path(os.environ.get("MONITOR_STATE_DIR", "/var/lib/tg-bark-monitor"))
 STATE = STATE_DIR / "state.json"
 MAINTENANCE = Path("/run/tg-bark-maintenance")
 COOLDOWN = 1800
@@ -165,8 +165,10 @@ async def once():
                 body += "\n此前故障：" + "；".join(state["last_fault"])
         else:
             body = "\n".join(errors)
+        label = os.environ.get("TG_ACCOUNT_LABEL", "").strip()[:20]
         payload = {
-            "title": "TG→Bark 已恢复" if kind == "recovery" else "TG→Bark 监控告警",
+            "title": ("TG→Bark 已恢复" if kind == "recovery" else "TG→Bark 监控告警")
+            + ("（" + label + "）" if label else ""),
             "body": socket.gethostname() + "\n" + body,
             "group": "tg-bark-monitor", "level": "active",
         }

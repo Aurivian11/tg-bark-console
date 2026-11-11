@@ -18,11 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from install_remote import AGENT_FILES, RELAY_FILES, release_version, write_manifests  # noqa: E402
+from install_remote import AGENT_FILES, RELAY_FILES, UNIT_FILES, release_version, write_manifests  # noqa: E402
 
 RELAY = Path("/opt/tg-bark-relay")
 AGENT = Path("/opt/tg-bark-console-agent")
 HEALTH = Path("/run/tg-bark-relay/health.json")
+UNITS = Path("/etc/systemd/system")
 
 
 def plan():
@@ -91,6 +92,15 @@ def main(argv=None):
         if not target.exists() or target.read_bytes() != source.read_bytes():
             changed.append(str(target))
         copy_atomic(source, target)
+    units_changed = []
+    for name in UNIT_FILES:
+        source, target = ROOT / "bundle" / name, UNITS / name
+        if not target.exists() or target.read_bytes() != source.read_bytes():
+            copy_atomic(source, target)
+            units_changed.append(name)
+    if units_changed:
+        systemctl("daemon-reload")
+        changed.extend(str(UNITS / n) for n in units_changed)
     version = write_manifests(git_revision())
     print("release %s (%s); fingerprint %s; updated: %s"
           % (release_version() or "unknown", git_revision() or "no git", version, ", ".join(changed) or "nothing"))

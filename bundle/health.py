@@ -9,7 +9,7 @@ import tempfile
 import time
 from telethon.tl.functions.updates import GetStateRequest
 
-HEALTH = Path("/run/tg-bark-relay/health.json")
+HEALTH = Path(os.environ.get("TG_HEALTH_PATH", "/run/tg-bark-relay/health.json"))
 UNFINISHED = ("pending", "retry", "inflight")
 
 
