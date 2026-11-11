@@ -1,5 +1,5 @@
 """Fixed root-side operations for the private Telegram/Bark console."""
-import contextlib, fcntl, ipaddress, json, math, os, pwd, re, shlex, shutil, socket, sqlite3, stat, subprocess, sys, tempfile, time
+import contextlib, fcntl, hashlib, ipaddress, json, math, os, pwd, re, shlex, shutil, socket, sqlite3, stat, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -124,6 +124,27 @@ def session_configured():
     try:
         with sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=1) as db:return bool(db.execute('SELECT 1 FROM sessions WHERE length(auth_key)>0 LIMIT 1').fetchone())
     except sqlite3.Error:return False
+SOURCE_DIR=Path('/opt/tg-bark-console')
+DEPLOYED={'relay':(Path('/opt/tg-bark-relay'),('relay.py','daemon.py','health.py','monitor.py'),'bundle/'),
+          'agent':(Path('/opt/tg-bark-console-agent'),('control.py','login_bridge.py'),'')}
+def file_digest(path):
+    try:return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:return None
+def code_status():
+    """Compare deployed copies with the console source (or the install manifest when there is none)."""
+    drift=[];version=None;checked=0
+    for label,(directory,names,prefix) in DEPLOYED.items():
+        try:manifest=json.loads((directory/'MANIFEST.json').read_text())
+        except (OSError,ValueError):manifest={}
+        if not isinstance(manifest,dict):manifest={}
+        version=version or (manifest.get('version') if isinstance(manifest.get('version'),str) else None)
+        expected=manifest.get('files') if isinstance(manifest.get('files'),dict) else {}
+        for name in names:
+            reference=file_digest(SOURCE_DIR/(prefix+name)) or expected.get(name)
+            if not reference:continue
+            checked+=1
+            if file_digest(directory/name)!=reference:drift.append(label+'/'+name)
+    return {'version':version,'checked':checked,'drift':drift,'consistent':checked>0 and not drift}
 def status():
     env=read_env();service=service_info();health={}
     try:
@@ -132,7 +153,7 @@ def status():
             keys=('updated','uptime','rpc_status','rpc_failures','worker_alive','queue_pending','dead_total','delivery_failed','last_delivery_success_at','queue_oldest_ready_age')
             health={k:raw.get(k) for k in keys};health['age_seconds']=max(0,round(time.time()-raw.get('updated',0),1))
     except (OSError,ValueError,TypeError):pass
-    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':monitor_enabled(env)}
+    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':monitor_enabled(env),'deployment':code_status()}
 def chats():
     path=STATE/'telegram.session'
     if not path.exists():return {'ok':True,'chats':[]}

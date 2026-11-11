@@ -146,10 +146,13 @@ class SSH:
                     else: raise
                 sftp.chmod(path,0o700)
             mkdir('/root/tg-bark-web-install'); mkdir(base); mkdir(base+'/bundle')
-            sources=[(script,'install_remote.py')]
+            # control.py / login_bridge.py have a single source at the repository root.
+            helpers=[ROOT/'control.py',ROOT/'login_bridge.py']
+            if not all(p.is_file() and not p.is_symlink() for p in helpers): raise RemoteError('installer_unavailable')
+            sources=[(script,'install_remote.py')]+[(p,p.name) for p in helpers]
             for p in sorted(bundle.rglob('*')):
                 if p.is_symlink(): raise RemoteError('unsafe_bundle')
-                if p.is_file(): sources.append((p,'bundle/'+p.relative_to(bundle).as_posix()))
+                if p.is_file() and p.name not in ('control.py','login_bridge.py'): sources.append((p,'bundle/'+p.relative_to(bundle).as_posix()))
             for source,relative in sources:
                 target=base+'/'+relative; directory=base
                 for part in relative.split('/')[:-1]:

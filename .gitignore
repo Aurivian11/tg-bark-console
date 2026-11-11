@@ -15,3 +15,7 @@ admin.json
 dist/
 backups/
 !example.env
+
+# Generated at install time from the root control.py / login_bridge.py
+bundle/control.py
+bundle/login_bridge.py

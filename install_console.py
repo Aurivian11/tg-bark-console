@@ -15,7 +15,7 @@ RELAY=Path('/opt/tg-bark-relay')
 CERT=Path('/etc/bark/tls/fullchain.pem')
 KEY=Path('/etc/bark/tls/key.pem')
 BACKEND_PORT=9088
-COPY_FILES=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','install_console.py','requirements.txt','README.md','SECURITY.md','example.env','.gitignore')
+COPY_FILES=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','install_console.py','sync_local.py','requirements.txt','README.md','SECURITY.md','example.env','.gitignore')
 COPY_DIRS=('static','bundle','deploy')
 UNITS=('tg-bark-console-agent.service','tg-bark-console.service','tg-bark-console-cert-refresh.service','tg-bark-console-cert-refresh.timer')
 class InstallError(Exception):pass
@@ -172,7 +172,6 @@ def nginx_text(port):
 def perform(host,port,report):
     os.umask(0o077)
     saved=read_state();copy_sources()
-    for name in ('control.py','login_bridge.py'):atomic(DEST/'bundle'/name,(DEST/name).read_bytes(),0o644)
     if not report['relay_present'] or report['resume_bootstrap']:
         ident=saved.get('bootstrap_install_id') or secrets.token_hex(16)
         saved.update(host=host,bootstrap_install_id=ident,bootstrap_done=False)

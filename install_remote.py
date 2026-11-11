@@ -11,6 +11,23 @@ UNIT=Path('/etc/systemd/system')
 class InstallError(Exception):
  def __init__(self,code,message):self.code=code;self.message=message
 
+RELAY_FILES=('relay.py','daemon.py','health.py','monitor.py')
+AGENT_FILES=('control.py','login_bridge.py')
+def source_file(name):
+ # Helpers live once at the repository root; bundle/ copies are only a legacy fallback.
+ for candidate in (BASE/name,BASE/'bundle'/name):
+  if candidate.is_file() and not candidate.is_symlink():return candidate
+ return None
+def file_digest(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def write_manifests(source=None):
+ """Record what was deployed so the console can detect drifted or stale copies."""
+ files={'relay':{n:file_digest(Path('/opt/tg-bark-relay')/n) for n in RELAY_FILES},
+        'agent':{n:file_digest(Path('/opt/tg-bark-console-agent')/n) for n in AGENT_FILES}}
+ version=hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()[:12]
+ for label,directory in (('relay','/opt/tg-bark-relay'),('agent','/opt/tg-bark-console-agent')):
+  atomic(Path(directory)/'MANIFEST.json',json.dumps({'version':version,'source':source,'files':files[label]},sort_keys=True)+'\n',0o644)
+ return version
+
 def emit(event,**kwargs):print(json.dumps({'event':event,**kwargs},ensure_ascii=False),flush=True)
 def step(name,message):emit('progress',step=name,message=message)
 def atomic(path,text,mode=0o600):
@@ -92,14 +109,15 @@ def main():
    Path(p).mkdir(parents=True,exist_ok=True);Path(p).chmod(0o700)
   step('python','安装通知程序及独立 Python 环境。')
   bundle=BASE/'bundle'
-  for name in ('relay.py','daemon.py','health.py','monitor.py'):
+  for name in RELAY_FILES:
    source=bundle/name
    if not source.is_file():raise InstallError('missing_bundle','安装包缺少通知程序。')
    compile(source.read_text(),str(source),'exec');shutil.copy2(source,Path('/opt/tg-bark-relay')/name);(Path('/opt/tg-bark-relay')/name).chmod(0o644)
-  for name in ('control.py','login_bridge.py'):
-   source=bundle/name
-   if not source.is_file():raise InstallError('missing_bundle','安装包缺少配置助手。')
+  for name in AGENT_FILES:
+   source=source_file(name)
+   if source is None:raise InstallError('missing_bundle','安装包缺少配置助手。')
    compile(source.read_text(),str(source),'exec');shutil.copy2(source,Path('/opt/tg-bark-console-agent')/name);(Path('/opt/tg-bark-console-agent')/name).chmod(0o644)
+  write_manifests()
   run(['python3','-m','venv','/opt/tg-bark-relay/venv'],umask=0o022)
   run(['/opt/tg-bark-relay/venv/bin/pip','install','--no-cache-dir','Telethon==1.45.0','aiohttp==3.14.5','tzdata'],600,umask=0o022)
   make_venv_readable('/opt/tg-bark-relay/venv')

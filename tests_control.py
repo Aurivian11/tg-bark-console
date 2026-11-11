@@ -244,5 +244,28 @@ class ReviewFixTests(unittest.TestCase):
         logout.assert_not_called()
         self.assertFalse(backup.exists())
 
+    def test_code_status_detects_drift(self):
+        root = Path(self.temp.name)
+        src, relay_dir, agent_dir = root / "src", root / "relay", root / "agent-code"
+        (src / "bundle").mkdir(parents=True)
+        relay_dir.mkdir()
+        agent_dir.mkdir()
+        names = {"relay": ("relay.py",), "agent": ("control.py",)}
+        (src / "bundle/relay.py").write_text("v2")
+        (src / "control.py").write_text("helper")
+        (relay_dir / "relay.py").write_text("v2")
+        (agent_dir / "control.py").write_text("helper")
+        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "files": {}}))
+        deployed = {"relay": (relay_dir, names["relay"], "bundle/"), "agent": (agent_dir, names["agent"], "")}
+        with patch.object(c, "SOURCE_DIR", src), patch.object(c, "DEPLOYED", deployed):
+            self.assertEqual(c.code_status(), {"version": "abc123", "checked": 2, "drift": [], "consistent": True})
+            (relay_dir / "relay.py").write_text("v1")
+            self.assertEqual(c.code_status()["drift"], ["relay/relay.py"])
+        # Without a source checkout the manifest is the reference.
+        digest = c.file_digest(relay_dir / "relay.py")
+        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "files": {"relay.py": digest}}))
+        with patch.object(c, "SOURCE_DIR", root / "missing"), patch.object(c, "DEPLOYED", {"relay": deployed["relay"]}):
+            self.assertTrue(c.code_status()["consistent"])
+
 
 if __name__=='__main__':unittest.main(verbosity=2)
