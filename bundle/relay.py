@@ -326,7 +326,7 @@ class ChannelNotifications:
             key = 0
         elif isinstance(peer, types.NotifyPeer) and isinstance(peer.peer, types.PeerChannel):
             key = utils.get_peer_id(peer.peer)
-        elif isinstance(peer, types.NotifyAll):
+        elif isinstance(peer, getattr(types, "NotifyAll", ())):
             self.generation += 1
             self.cache.clear()
             self.failures.clear()
