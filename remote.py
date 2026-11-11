@@ -2,6 +2,7 @@
 import base64, hashlib, ipaddress, json, logging, re, shlex, socket, stat, time
 from pathlib import Path
 import paramiko
+from install_remote import BARK_ASSETS, MIN_SYSTEMD, SUPPORTED_TEXT, platform_support, systemd_version
 logging.getLogger('paramiko').setLevel(logging.CRITICAL)
 ROOT = Path(__file__).resolve().parent
 MAX_OUTPUT = 512 * 1024
@@ -11,6 +12,7 @@ class RemoteError(Exception):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+BARK_URL_RE = re.compile(r'https://(?:\[[0-9A-Fa-f:]{2,45}\]|[0-9.]{7,15})(?::[0-9]{1,5})?')
 FINGERPRINT_RE = re.compile(r'SHA256:[A-Za-z0-9+/=_-]{1,64}')
 def fingerprint_of(key):
     return 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
@@ -58,9 +60,10 @@ def validate_target(data):
     return host, port, password
 PREFLIGHT = r'''printf 'uid='; id -u
 printf 'machine='; uname -m
-awk -F= '/^(ID|VERSION_ID)=/ {gsub(/"/,"",$2);print $1 "=" $2}' /etc/os-release
+awk -F= '/^(ID|VERSION_ID|ID_LIKE|PRETTY_NAME)=/ {gsub(/"/,"",$2);print $1 "=" $2}' /etc/os-release
+printf 'systemd='; systemctl --version 2>/dev/null | head -n 1
 printf 'free_kb='; df -Pk / | awk 'NR==2 {print $4}'
-for spec in 0050 01BB; do
+for spec in 0050; do
  if awk -v p="$spec" '$4=="0A" && $2 ~ (":" p "$") {found=1} END {exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then printf 'port_%s=busy\n' "$spec"; else printf 'port_%s=free\n' "$spec"; fi
 done
 if [ -e /opt/tg-bark-relay ] || [ -e /etc/tg-bark-relay ] || [ -e /etc/systemd/system/bark-server.service ] || [ -e /var/lib/bark-server ]; then printf 'existing=1\n'; else printf 'existing=0\n'; fi
@@ -115,11 +118,13 @@ class SSH:
     def preflight(self):
         text=self.capture(PREFLIGHT,timeout=25)
         f=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
+        system=platform_support(f,f.get('machine',''))
         return [
             {'name':'root','ok':f.get('uid')=='0','message':'root 权限'},
-            {'name':'os','ok':f.get('ID')=='debian' and f.get('VERSION_ID')=='12','message':'Debian 12'},
-            {'name':'architecture','ok':f.get('machine')=='x86_64','message':'x86_64 架构'},
-            {'name':'ports','ok':f.get('port_0050')==f.get('port_01BB')=='free','message':'80 / 443 端口空闲'},
+            {'name':'os','ok':system['ok'],'message':system['name']+('' if system['ok'] else '（支持：'+SUPPORTED_TEXT+'）')},
+            {'name':'architecture','ok':f.get('machine') in BARK_ASSETS,'message':'x86_64 或 ARM64 架构'},
+            {'name':'systemd','ok':systemd_version(f.get('systemd',''))>=MIN_SYSTEMD,'message':'systemd '+str(MIN_SYSTEMD)+' 或更高'},
+            {'name':'ports','ok':f.get('port_0050')=='free','message':'80 端口空闲（申请证书用；Bark 端口随机生成）'},
             {'name':'existing','ok':f.get('existing')=='0','message':'没有已存在的 Bark / 转发服务'},
             {'name':'disk','ok':f.get('free_kb','').isdigit() and int(f['free_kb'])>=600*1024,'message':'至少 600 MB 可用磁盘'}]
     def control(self, action, payload):
@@ -166,9 +171,9 @@ class SSH:
         except RemoteError: raise
         except Exception: raise RemoteError('upload_failed') from None
         finally: sftp.close()
-        self.capture('command -v python3 >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1)',timeout=240)
+        self.capture('command -v python3 >/dev/null 2>&1 || { if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 >/dev/null 2>&1; else dnf -y install python3 >/dev/null 2>&1; fi; }',timeout=300)
         ch=self.channel('/usr/bin/python3 -u '+shlex.quote(base+'/install_remote.py'))
-        buffer=b''; deadline=time.monotonic()+1200
+        buffer=b''; deadline=time.monotonic()+1200; result={}
         try:
             ch.sendall((json.dumps({'host':self.host,'install_id':job_id})+'\n').encode());ch.shutdown_write()
             while True:
@@ -185,10 +190,15 @@ class SSH:
                             if re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',step) and len(message)<=500:
                                 progress({'step':step,'message':message})
                         elif isinstance(event,dict) and event.get('event')=='error': raise RemoteError('installation_failed')
+                        elif isinstance(event,dict) and event.get('event')=='complete':
+                            # The installer picks the Bark port; report the resulting address to the wizard.
+                            url=event.get('bark_url')
+                            if isinstance(url,str) and BARK_URL_RE.fullmatch(url): result['bark_url']=url
                 if ch.recv_stderr_ready(): ch.recv_stderr(32768)
                 if ch.exit_status_ready() and not ch.recv_ready() and not ch.recv_stderr_ready(): break
                 time.sleep(.05)
             if ch.recv_exit_status()!=0: raise RemoteError('installation_failed')
+            return result
         except RemoteError: raise
         except Exception: raise RemoteError('ssh_disconnected') from None
         finally: ch.close()

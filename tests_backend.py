@@ -537,6 +537,30 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'fingerprint_mismatch')
         self.assertEqual(attempts, [])
 
+    def preflight(self, **fields):
+        base = {'uid': '0', 'machine': 'x86_64', 'ID': 'debian', 'VERSION_ID': '12', 'systemd': 'systemd 252 (252)',
+                'free_kb': str(2 * 1024 * 1024), 'port_0050': 'free', 'existing': '0'}
+        base.update(fields)
+        ssh = object.__new__(remote.SSH)
+        with patch.object(remote.SSH, 'capture', return_value=''.join('%s=%s\n' % kv for kv in base.items())):
+            return {c['name']: c['ok'] for c in ssh.preflight()}
+
+    def test_remote_preflight_accepts_multiple_distributions(self):
+        self.assertTrue(all(self.preflight().values()))
+        self.assertTrue(all(self.preflight(ID='ubuntu', VERSION_ID='24.04', machine='aarch64').values()))
+        self.assertTrue(all(self.preflight(ID='rocky', VERSION_ID='9.5', ID_LIKE='rhel centos fedora').values()))
+        self.assertFalse(self.preflight(ID='centos', VERSION_ID='7')['os'])
+        self.assertFalse(self.preflight(machine='armv7l')['architecture'])
+        self.assertFalse(self.preflight(systemd='systemd 239 (239)')['systemd'])
+        self.assertFalse(self.preflight(port_0050='busy')['ports'])
+        self.assertNotIn('01BB', remote.PREFLIGHT)
+
+    def test_installer_bark_address_format(self):
+        for good in ('https://203.0.113.9:21345', 'https://203.0.113.9', 'https://[2001:db8::1]:21345'):
+            self.assertTrue(remote.BARK_URL_RE.fullmatch(good), good)
+        for bad in ('http://203.0.113.9:21345', 'https://evil.example:21345', 'https://203.0.113.9:21345/path'):
+            self.assertFalse(remote.BARK_URL_RE.fullmatch(bad), bad)
+
     def test_new_settings_fields_are_writable(self):
         data = console.writable_settings({"monitor_enabled": True, "quiet_mode": "defer"})
         self.assertEqual(data, {"monitor_enabled": True, "quiet_mode": "defer"})

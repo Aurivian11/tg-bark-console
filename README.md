@@ -17,7 +17,7 @@ tg-bark-console（Telegram 通知管理控制台）是一个面向个人使用�
 
 项目把日常操作集中到一个带登录保护的网页中：可以查看服务与队列状态，调整 Bark 地址、铃声和免打扰时段，选择需要完整接收消息的群，或重新完成 Telegram 登录。完成配置后，转发服务独立运行，日常接收提醒无需一直打开管理网页。
 
-除了管理当前服务器，项目还提供新服务器部署向导。填写 SSH 信息后，依次检查系统、端口和主机指纹，安装 Bark、消息转发程序及 HTTPS 证书，再引导完成 Telegram 验证和手机 Bark 绑定。当前自动安装面向 **Debian 12 x86_64**；验证码、可能的两步验证密码和 Bark 设备注册仍需本人操作。
+除了管理当前服务器，项目还提供新服务器部署向导。填写 SSH 信息后，依次检查系统、端口和主机指纹，安装 Bark、消息转发程序及 HTTPS 证书，再引导完成 Telegram 验证和手机 Bark 绑定。自动安装支持多种 Debian 系与 RHEL 系发行版（x86_64 与 ARM64，见“运行要求”）；验证码、可能的两步验证密码和 Bark 设备注册仍需本人操作。
 
 本仓库包含原生 HTML／CSS／JavaScript 网页、FastAPI 后端、固定操作权限助手、Telegram 转发程序、安装脚本和测试。Telegram 账号连接使用 Telethon，手机通知由 Bark 对接 Apple APNs。本项目是独立的个人管理工具，与 Telegram、Bark 官方维护者不存在官方隶属关系。
 
@@ -93,7 +93,7 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 - **管理当前服务器**：登录网页，在“当前服务”中调整提醒范围、Bark 地址和 Key、铃声、免打扰时段或 Telegram 登录。
 - **部署新服务器**：在“部署新服务器”中填写 SSH 信息，依次完成连接检查、自动安装、Telegram 登录和手机 Bark 绑定。
 
-自动部署目前支持 **Debian 12 x86_64**。Telegram 验证码、可能的两步验证密码，以及手机 Bark 添加服务器后生成 Key，仍需按页面引导手动完成。新机的完整安装流程尚未完成实机端到端验收，具体测试范围见文末。
+自动部署支持多种 Debian 系与 RHEL 系发行版（见下方“运行要求”）。Telegram 验证码、可能的两步验证密码，以及手机 Bark 添加服务器后生成 Key，仍需按页面引导手动完成。新机的完整安装流程尚未完成实机端到端验收，具体测试范围见文末。
 
 跳转效果受聊天类型和 Telegram 客户端支持情况影响，旧式普通群可能只能打开聊天列表。自定义三全音需先在手机 Bark 中导入。故障与恢复提醒默认开启，可在设置中关闭。
 
@@ -101,9 +101,32 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 
 ## 环境要求
 
-自动安装支持 **Debian 12 x86_64**，需要 root 权限、至少 600 MB 可用磁盘及公网 IPv4 或 IPv6。建议使用有充足空闲内存和稳定磁盘 I/O 的服务器。
+自动安装需要 root 权限、至少 600 MB 可用磁盘、公网 IPv4 或 IPv6，以及 systemd 247 或更高版本。建议使用有充足空闲内存和稳定磁盘 I/O 的服务器。
 
-全新部署要求 TCP 80、443 空闲且公网可访问，用于 IP 证书签发和 Bark。控制台默认使用 HTTPS 9443，内部应用只监听 `127.0.0.1:9088`。请开放实际选用的网页端口；无需对外开放 9088。
+| 系统 | 版本 | 架构 | 状态 |
+| --- | --- | --- | --- |
+| Debian | 12 | x86_64 | 已实机验证 |
+| Debian | 13 及更新 | x86_64 / ARM64 | 已适配，未实机验证 |
+| Ubuntu | 22.04、24.04 及更新 | x86_64 / ARM64 | 已适配，未实机验证 |
+| RHEL / Rocky Linux / AlmaLinux / CentOS Stream / Oracle Linux | 9 及更新 | x86_64 / ARM64 | 已适配，未实机验证 |
+| Fedora | 38 及更新 | x86_64 / ARM64 | 已适配，未实机验证 |
+
+其他基于 Debian、Ubuntu 或 RHEL 的衍生版会按所属系列尝试安装。安装器按能力判断而不只看名称：两个 Python 环境需要 Python 3.10 或更高版本（RHEL 9 默认是 3.9，安装器会并行安装 `python3.12` 或 `python3.11`）；Debian 11、Ubuntu 20.04、RHEL / CentOS 8 及更早版本不满足要求。RHEL 系上，安装器会在 SELinux 强制模式下为网页端口登记 `http_port_t` 并允许 nginx 反向代理，全新安装的 nginx 会改用精简的 `nginx.conf`（原文件保留为 `nginx.conf.tg-bark-orig`），以免默认站点占用 80 端口。
+
+### 端口
+
+全新安装不再使用固定端口：
+
+| 用途 | 端口 | 是否需要对外开放 |
+| --- | --- | --- |
+| IP 证书签发与续期（Let's Encrypt 只验证 80） | TCP 80，固定 | 是 |
+| Bark 推送服务 | 在 10000–32767 中随机生成 | 是 |
+| 网页控制台 HTTPS | 在 10000–32767 中随机生成 | 是 |
+| 控制台内部应用 | 在 10000–32767 中随机生成，只监听 `127.0.0.1` | 否 |
+
+随机端口会避开已被占用的端口，安装结束时打印实际地址；Bark 地址形如 `https://服务器IP:端口`，需按此填入手机 Bark。可用 `--port` 和 `--bark-port` 指定端口。重新运行安装器时会沿用已安装的端口，不会重新生成；本项目早期安装的服务器继续使用原来的 443 和 9443。
+
+本机启用了 firewalld 或 ufw 时，安装器会放行上述对外端口。云服务商的安全组需要自行放行。
 
 遇到已有服务、端口冲突或不支持的系统，安装器会停止，不会自动覆盖其他业务。IPv6 地址传给命令行时不要加方括号；浏览器地址需要方括号。
 
@@ -111,19 +134,21 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 
 先下载完整仓库并上传到目标服务器、解压，进入含 `install_console.py` 的源码目录。若仓库为私有仓库，需要先登录有访问权限的 GitHub 账号，再通过 **Code → Download ZIP** 下载；保留 `static`、`bundle` 和 `deploy` 等目录，不要只下载单个安装脚本。
 
-服务器需已安装 Python 3。缺少时，先以 root 执行 `apt-get update`，再执行 `apt-get install -y python3 python3-venv`。以下占位内容需要替换为自己的公网 IP。
+服务器需已安装 Python 3。缺少时，Debian / Ubuntu 以 root 执行 `apt-get update && apt-get install -y python3 python3-venv`，RHEL 系执行 `dnf -y install python3`。以下占位内容需要替换为自己的公网 IP。
 
 ```sh
 python3 install_console.py --host YOUR_PUBLIC_IP --check
 python3 install_console.py --host YOUR_PUBLIC_IP
 ```
 
-自定义网页端口：
+端口默认随机生成，预检输出里的 `url` 就是将要使用的网页地址。需要固定端口时：
 
 ```sh
-python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --check
-python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
+python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --bark-port 8443 --check
+python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --bark-port 8443
 ```
+
+没有指定端口时，单独运行 `--check` 每次显示的随机端口可能不同；实际安装时选定的端口会保存下来。
 
 `--check` 只读取系统、端口、源码及证书状态，不安装软件、不写生产配置、不启停任何服务。预检通过后再运行不带 `--check` 的命令。
 
@@ -131,7 +156,7 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 
 - **没有通知服务**：先调用固定安装器搭建 Bark、证书和转发环境。Telegram 转发保持未启动，等待网页完成登录和 Bark 绑定。
 - **已有通知服务**：不会覆盖原 session、环境配置或 relay 源代码。当前版本要求 relay 支持 `BARK_SOUND`、`TG_PRIVATE`、`TG_QUIET_WINDOWS` 和 `TG_GROUP_ALL_MESSAGES`。旧版本会被预检阻止，需先在服务器备份并核对升级；不要直接覆盖正在工作的程序。
-- **已有 nginx**：保留其他站点。仅新增或更新本控制台的配置，`nginx -t` 通过后才 reload。首次安装 nginx 时会移除该次安装生成的默认站点，使 80 端口继续供证书续期使用。
+- **已有 nginx**：保留其他站点。仅新增或更新本控制台的配置，`nginx -t` 通过后才 reload。首次安装 nginx 时会移除该次安装生成的默认站点（RHEL 系为替换默认 `nginx.conf`），使 80 端口继续供证书续期使用。
 - **更新控制台**：先完成或取消网页里正在进行的安装、登录与配置操作，再从新源码目录运行安装命令。更新会重启网页与权限助手，浏览器需要重新登录；不会自动重启 Telegram relay。
 
 安装完成后打开终端显示的 HTTPS 地址，输入初始管理密码。现有证书必须覆盖填写的 IP；控制台使用 `/etc/bark/tls` 中的证书，并每五分钟检查证书变化后 reload nginx。Bark 的证书申请与续期仍由其自身安装流程或原有证书管理负责。
@@ -149,7 +174,7 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 ### 为另一台服务器安装
 
 1. 填公网 IP、SSH 端口、root 用户及密码，点“获取服务器指纹”并与服务商控制台核对；确认一致后才会用密码连接，并显示预检结果。
-2. 确认安装，等待页面显示各阶段结果。已有 Bark／relay 或占用 80、443 时会停止。
+2. 确认安装，等待页面显示各阶段结果。已有 Bark／relay 或 80 端口被占用时会停止；Bark 端口随机生成，页面会显示完整的 Bark 地址。
 3. 填自己的 Telegram `api_id`、`api_hash` 和带国家区号的手机号，输入收到的验证码；设置了两步验证时继续输入密码。
 4. 在手机 Bark 的服务器列表添加新地址，复制该服务器生成的 Key，粘贴到网页。
 5. 保存并启用，发送测试，再用一条真实 Telegram 消息检查接收与跳转。

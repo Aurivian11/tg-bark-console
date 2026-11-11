@@ -1,6 +1,7 @@
 """Offline tests; never invoke installation on the host."""
 import contextlib, hashlib, io, json, os, pwd, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import install_console as m
 class ConsoleInstallerTests(unittest.TestCase):
@@ -38,9 +39,63 @@ class ConsoleInstallerTests(unittest.TestCase):
     with self.assertRaises(m.InstallError):m.copy_sources()
  def test_nginx_render_keeps_other_directives(self):
   with tempfile.TemporaryDirectory() as temp:
-   root=Path(temp);(root/'deploy').mkdir();(root/'deploy/nginx.conf').write_text('listen 9443 ssl http2;\nproxy_request_buffering off;')
-   with patch.object(m,'DEST',root):text=m.nginx_text(9444)
+   root=Path(temp);(root/'deploy').mkdir();(root/'deploy/nginx.conf').write_text('listen 9443 ssl http2;\nproxy_request_buffering off;\nproxy_pass http://127.0.0.1:9088;\nproxy_pass http://127.0.0.1:9088;')
+   with patch.object(m,'DEST',root):text=m.nginx_text(9444,21000)
+   self.assertEqual(text.count('proxy_pass http://127.0.0.1:21000;'),2);self.assertNotIn('9088',text)
    self.assertIn('listen 9444 ssl http2;',text);self.assertIn('listen [::]:9444 ssl http2;',text);self.assertIn('proxy_request_buffering off;',text)
+class PortTests(unittest.TestCase):
+    def test_fresh_install_gets_distinct_random_ports(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, "CONFIG", Path(temp)), patch.object(m, "SYSTEMD", Path(temp)):
+            port, backend = m.resolve_ports(None, {}, {22, 443})
+        low, high = m.base.PORT_RANGE
+        self.assertTrue(low <= port <= high and low <= backend <= high)
+        self.assertNotEqual(port, backend)
+
+    def test_existing_installation_keeps_its_ports(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, "CONFIG", Path(temp)), patch.object(m, "SYSTEMD", Path(temp)):
+            (Path(temp) / "console.env").write_text("CONSOLE_ORIGIN=https://203.0.113.9:9443\nCONSOLE_AGENT_SOCKET=/run/x\n")
+            (Path(temp) / "tg-bark-console.service").write_text("ExecStart=/x/uvicorn app:app --host 127.0.0.1 --port 9088 --no-access-log\n")
+            self.assertEqual(m.resolve_ports(None, {}, set()), (9443, 9088))
+            self.assertEqual(m.resolve_ports(None, {"console_port": 21111, "backend_port": 22222}, set()), (21111, 22222))
+            self.assertEqual(m.resolve_ports(30000, {}, set()), (30000, 9088))
+            (Path(temp) / "console.env").write_text("CONSOLE_ORIGIN=https://[2001:db8::1]:18443\n")
+            self.assertEqual(m.existing_console_port(), 18443)
+
+    def test_unit_template_gets_backend_port(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "deploy").mkdir()
+            (root / "deploy/tg-bark-console.service").write_text("ExecStart=/v/uvicorn app:app --port 9088 --no-access-log\n")
+            (root / "deploy/other.service").write_text("ExecStart=/bin/true\n")
+            with patch.object(m, "DEST", root):
+                self.assertIn("--port 21000 --no-access-log", m.unit_text("tg-bark-console.service", 21000))
+                self.assertEqual(m.unit_text("other.service", 21000), "ExecStart=/bin/true\n")
+
+    def test_main_passes_resolved_ports(self):
+        report = {"ok": True, "checks": [], "family": "apt"}
+        with patch.object(m, "read_state", return_value={}), patch.object(m, "listeners", return_value={}), \
+                patch.object(m, "resolve_ports", return_value=(21000, 22000)) as resolve, \
+                patch.object(m, "check", return_value=report) as check, patch.object(m, "perform"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(m.main(["--host", "8.8.8.8", "--check"]), 0)
+        self.assertIsNone(resolve.call_args[0][0])
+        check.assert_called_once_with("8.8.8.8", 21000, 22000)
+
+    def test_selinux_rules_only_when_enforcing(self):
+        with patch.object(m, "selinux_enforcing", return_value=False), patch.object(m, "command") as command:
+            m.allow_nginx_port(21000, "dnf")
+        command.assert_not_called()
+        calls = []
+        def fake(argv, **kw):
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stdout="")
+        with patch.object(m, "selinux_enforcing", return_value=True), patch.object(m.shutil, "which", return_value="/usr/sbin/semanage"), \
+                patch.object(m, "command", side_effect=fake):
+            m.allow_nginx_port(21000, "dnf")
+        self.assertIn(["semanage", "port", "-a", "-t", "http_port_t", "-p", "tcp", "21000"], calls)
+        self.assertIn(["setsebool", "-P", "httpd_can_network_connect", "on"], calls)
+
+
 class FreshInstallPermissionTests(unittest.TestCase):
  def test_copy_roots_are_readable_with_private_umask(self):
   with tempfile.TemporaryDirectory() as temp:

@@ -179,6 +179,7 @@ class Job:
     touched: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: object = None
+    bark_url: object = None
 
     def expired(self):
         now = time.monotonic()
@@ -195,6 +196,7 @@ class Job:
             "port": self.port,
             "phase": self.phase,
             "fingerprint": self.fingerprint,
+            "bark_url": self.bark_url,
             "checks": self.checks,
             "progress": list(self.progress[-100:]),
             "error": self.error,
@@ -879,7 +881,9 @@ async def install_job(j):
                     del j.progress[:-100]
 
         try:
-            await asyncio.to_thread(j.ssh.install, j.id, progress)
+            installed = await asyncio.to_thread(j.ssh.install, j.id, progress)
+            if isinstance(installed, dict) and isinstance(installed.get("bark_url"), str):
+                j.bark_url = installed["bark_url"]
             result = await asyncio.to_thread(j.ssh.control, "status", {})
             if not result.get("ok"):
                 raise RemoteError("installation_failed")

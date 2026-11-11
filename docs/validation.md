@@ -81,3 +81,13 @@ Chromium 场景覆盖：正确／错误管理密码、Secure/HttpOnly/SameSite C
 | tests_console_installer.py | 11 项通过 |
 
 合计 **105 项通过，0 失败**。
+
+## 2026-11-11 多系统支持与随机端口
+
+- 安装器按发行版系列（apt / dnf）、systemd 版本（≥ 247）和可用的 Python（≥ 3.10）判断能否安装，支持 Debian 12+、Ubuntu 22.04+、RHEL / Rocky / AlmaLinux / CentOS Stream / Oracle Linux 9+、Fedora 38+，架构为 x86_64 或 ARM64。ARM64 的 Bark 程序使用 GitHub 发布页公布的 sha256 校验值固定。
+- 全新安装时 Bark 端口、网页端口和内部端口在 10000–32767 中随机生成并写入安装记录；已有安装沿用现有端口。证书签发与续期仍需要 TCP 80。
+- RHEL 系：按需并行安装 Python 3.12 / 3.11，SELinux 强制模式下登记网页端口并允许 nginx 代理，全新安装的 nginx 改用精简主配置。启用 firewalld / ufw 时放行所用端口。
+
+**验证范围：** 以上逻辑由自动测试覆盖（发行版识别矩阵、端口选择与沿用、模板渲染、SELinux 与防火墙分支、远程预检），并在 Debian 12 x86_64 上通过只读预检确认现有安装的端口被正确识别和沿用。除 Debian 12 x86_64 外，其他系统与 ARM64 **尚未实机安装验证**。
+
+合计 **122 项自动测试通过，0 失败**（tests_backend 30、tests_control 26、tests_relay 27、tests_installer 15、tests_console_installer 16、tests_login_flow 8）。

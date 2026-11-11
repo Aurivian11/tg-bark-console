@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Fixed Debian 12 bootstrap. JSON on stdin; no credentials are accepted here."""
-import fcntl, hashlib, ipaddress, json, os, platform, pwd, re, shutil, subprocess, sys, time, urllib.request
+"""Bootstrap for apt- and dnf-based systemd distributions. JSON on stdin; no credentials are accepted here."""
+import fcntl, hashlib, ipaddress, json, os, platform, pwd, re, secrets, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 BASE=Path(__file__).resolve().parent
 STATE=Path('/var/lib/tg-bark-installer/state.json')
-BARK_SHA='aaede9e304524550ad8b11ea8ae99fa0a84145064d128a211f4437374ece97a9'
+# Checksums are the sha256 digests GitHub publishes for the v2.3.9 release assets.
+BARK_RELEASE='https://github.com/Finb/bark-server/releases/download/v2.3.9/'
+BARK_ASSETS={'x86_64':('bark-server_linux_amd64','aaede9e304524550ad8b11ea8ae99fa0a84145064d128a211f4437374ece97a9'),
+             'aarch64':('bark-server_linux_armv8','9b8470cce74ab7295890c2684da3d565bdf78adf8dd16174fb41311df6d84d95')}
+BARK_SHA=BARK_ASSETS['x86_64'][1]
+MIN_PYTHON=(3,10)      # aiohttp / FastAPI / uvicorn floor
+MIN_SYSTEMD=247        # LoadCredential=
+PORT_RANGE=(10000,32767)  # below the Linux ephemeral range, so outgoing sockets never squat on it
+APT_MINIMUM={'debian':12,'ubuntu':22}
+DNF_MINIMUM={'rhel':9,'centos':9,'rocky':9,'almalinux':9,'ol':9,'fedora':38}
+SUPPORTED_TEXT='Debian 12+、Ubuntu 22.04+、RHEL / Rocky / AlmaLinux / CentOS Stream 9+、Fedora 38+（x86_64 或 ARM64，systemd 247+）'
+PYTHON_CANDIDATES=('python3','python3.13','python3.12','python3.11','python3.10')
 ACME_SHA='c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7'
 UNIT=Path('/etc/systemd/system')
 class InstallError(Exception):
@@ -41,6 +52,104 @@ def run(args,timeout=300,ok=(0,),umask=-1):
  log.chmod(0o600)
  if r.returncode not in ok:raise InstallError('command_failed','安装步骤失败，详细记录保存在目标服务器 /var/log/tg-bark-installer.log。')
  return r.stdout
+
+def os_release():
+    try:lines=Path('/etc/os-release').read_text().splitlines()
+    except OSError:return {}
+    return {k:v.strip().strip('"\'') for k,v in (line.split('=',1) for line in lines if '=' in line)}
+
+def platform_support(release,machine):
+    """Classify an os-release mapping: package family, readable name and whether we can install."""
+    ident=str(release.get('ID','')).lower();like=str(release.get('ID_LIKE','')).lower().split()
+    version=str(release.get('VERSION_ID',''))
+    try:major=int(version.split('.')[0])
+    except ValueError:major=None
+    family=minimum=None
+    if ident in APT_MINIMUM:family,minimum='apt',APT_MINIMUM[ident]
+    elif ident in DNF_MINIMUM:family,minimum='dnf',DNF_MINIMUM[ident]
+    elif 'debian' in like or 'ubuntu' in like:family='apt'
+    elif any(x in like for x in ('rhel','fedora','centos')):family='dnf'
+    # Derivatives and rolling releases have no known floor; the Python and systemd checks decide.
+    ok=family is not None and machine in BARK_ASSETS and (minimum is None or major is None or major>=minimum)
+    name=str(release.get('PRETTY_NAME') or (ident+' '+version).strip() or '未知系统')[:80]
+    return {'ok':ok,'family':family,'name':name,'arch':machine}
+
+def systemd_version(text):
+    m=re.search(r'systemd\s+(\d+)',text or '')
+    return int(m.group(1)) if m else 0
+
+def random_port(exclude=()):
+    low,high=PORT_RANGE
+    for _ in range(500):
+        port=low+secrets.randbelow(high-low+1)
+        if port not in exclude:return port
+    raise InstallError('port_unavailable','没有找到可用的随机端口。')
+
+def valid_port(value):
+    return isinstance(value,int) and not isinstance(value,bool) and 1<=value<=65535
+
+def choose_bark_port(requested,prior,used):
+    """Explicit request > port of this installation (state or deployed unit) > a random free port."""
+    if requested is not None:
+        if not valid_port(requested) or requested==80:raise InstallError('invalid_request','Bark 端口无效；80 端口保留给证书验证。')
+        return requested
+    if valid_port(prior.get('bark_port')):return prior['bark_port']
+    try:m=re.search(r'--addr \S*:(\d{1,5})\b',Path(UNIT/'bark-server.service').read_text())
+    except OSError:m=None
+    if m and valid_port(int(m.group(1))):return int(m.group(1))
+    return random_port(set(used)|{80})
+
+def install_packages(family):
+    if family=='apt':
+        run(['apt-get','update'],600)
+        run(['apt-get','install','-y','python3-venv','curl','openssl','socat','ca-certificates'],600)
+    else:
+        # Minimal RHEL images ship curl-minimal, which conflicts with curl: only add what is missing.
+        missing=[name for name in ('curl','openssl','socat') if shutil.which(name) is None]
+        run(['dnf','-y','install','python3','python3-pip','ca-certificates',*missing],900)
+
+def python_version(executable):
+    try:r=subprocess.run([executable,'-c','import sys;print("%d.%d"%sys.version_info[:2])'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=15)
+    except (OSError,subprocess.TimeoutExpired):return None
+    m=re.fullmatch(r'(\d+)\.(\d+)',r.stdout.strip())
+    return (int(m.group(1)),int(m.group(2))) if m and r.returncode==0 else None
+
+def usable_python():
+    for name in PYTHON_CANDIDATES:
+        path=shutil.which(name)
+        if path and (python_version(path) or (0,0))>=MIN_PYTHON:return path
+    return None
+
+def find_python(family):
+    """A Python new enough for the virtual environments; RHEL 9's default 3.9 needs a side-by-side one."""
+    found=usable_python()
+    if not found and family=='dnf':
+        for package in ('python3.12','python3.11'):
+            try:run(['dnf','-y','install',package,package+'-pip'],900)
+            except InstallError:continue
+            found=usable_python()
+            if found:break
+    if not found:raise InstallError('python_missing','需要 Python 3.10 或更高版本，当前系统的软件源无法提供。')
+    return found
+
+def quiet(args,timeout=60):
+    try:return subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=timeout)
+    except (OSError,subprocess.TimeoutExpired):return None
+
+def open_firewall(ports):
+    """Best effort: allow our TCP ports through an active firewalld or ufw. Cloud security groups stay manual."""
+    used=[]
+    if shutil.which('firewall-cmd'):
+        state=quiet(['firewall-cmd','--state'])
+        if state is not None and state.returncode==0:
+            for port in ports:quiet(['firewall-cmd','--permanent','--add-port=%d/tcp'%port])
+            quiet(['firewall-cmd','--reload']);used.append('firewalld')
+    if shutil.which('ufw'):
+        status=quiet(['ufw','status'])
+        if status is not None and 'Status: active' in status.stdout:
+            for port in ports:quiet(['ufw','allow','%d/tcp'%port])
+            used.append('ufw')
+    return used
 
 def listening_ports():
  ports=set()
@@ -81,7 +190,7 @@ def main():
  if os.geteuid()!=0:raise InstallError('root_required','安装需要 root 权限。')
  raw=sys.stdin.readline(32769)
  if len(raw)>32768:raise InstallError('invalid_request','安装参数过长。')
- cfg=json.loads(raw);host=str(ipaddress.ip_address(cfg['host']));install_id=cfg['install_id']
+ cfg=json.loads(raw);host=str(ipaddress.ip_address(cfg['host']));install_id=cfg['install_id'];requested_port=cfg.get('bark_port')
  if not ipaddress.ip_address(host).is_global or not re.fullmatch('[a-f0-9]{32}',install_id):raise InstallError('invalid_request','公网 IP 或任务编号无效。')
  lock=open('/run/lock/tg-bark-installer.lock','w')
  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -89,18 +198,22 @@ def main():
  try:
   prior=json.loads(STATE.read_text()) if STATE.exists() else {}
   ours=prior.get('install_id')==install_id
-  release=dict(line.split('=',1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
-  if release.get('ID','').strip('"')!='debian' or release.get('VERSION_ID','').strip('"')!='12' or platform.machine()!='x86_64':raise InstallError('unsupported_system','当前自动安装支持 Debian 12 x86_64。')
+  system=platform_support(os_release(),platform.machine())
+  if not system['ok']:raise InstallError('unsupported_system','当前自动安装支持 '+SUPPORTED_TEXT+'。')
+  if systemd_version(run(['systemctl','--version'],30))<MIN_SYSTEMD:raise InstallError('unsupported_system','需要 systemd '+str(MIN_SYSTEMD)+' 或更高版本。')
   if not ours and any(Path(p).exists() for p in ('/opt/tg-bark-relay','/etc/tg-bark-relay/relay.env','/etc/systemd/system/bark-server.service')):raise InstallError('existing_service','目标已有通知服务，已停止安装以避免覆盖。')
   if shutil.disk_usage('/').free<600*1024*1024:raise InstallError('disk_space','目标可用磁盘不足 600 MB。')
+  used=listening_ports()
+  bark_port=choose_bark_port(requested_port,prior if ours else {},used)
   if not ours:
-   if listening_ports() & {80,443}:raise InstallError('port_conflict','目标 80 或 443 端口被占用，未修改现有业务。')
+   if 80 in used:raise InstallError('port_conflict','目标 80 端口被占用（申请证书需要），未修改现有业务。')
+   if bark_port in used:raise InstallError('port_conflict','所选 Bark 端口 '+str(bark_port)+' 已被占用，未修改现有业务。')
   STATE.parent.mkdir(parents=True,exist_ok=True);STATE.parent.chmod(0o700)
-  def mark(phase):atomic(STATE,json.dumps({'install_id':install_id,'host':host,'phase':phase,'updated':time.time()}))
+  def mark(phase):atomic(STATE,json.dumps({'install_id':install_id,'host':host,'phase':phase,'bark_port':bark_port,'updated':time.time()}))
   UNIT.mkdir(parents=True,exist_ok=True)
-  mark('installing');step('system','检查通过，准备系统依赖。')
-  run(['apt-get','update'],600)
-  run(['apt-get','install','-y','python3-venv','curl','openssl','socat','ca-certificates'],600)
+  mark('installing');step('system','检查通过（'+system['name']+'），准备系统依赖。')
+  install_packages(system['family'])
+  python=find_python(system['family'])
   run(['timedatectl','set-ntp','true'],30,ok=(0,1))
   account('tg-bark');account('bark')
   for p in ('/opt/tg-bark-relay','/opt/tg-bark-console-agent'):
@@ -118,10 +231,10 @@ def main():
    if source is None:raise InstallError('missing_bundle','安装包缺少配置助手。')
    compile(source.read_text(),str(source),'exec');shutil.copy2(source,Path('/opt/tg-bark-console-agent')/name);(Path('/opt/tg-bark-console-agent')/name).chmod(0o644)
   write_manifests()
-  run(['python3','-m','venv','/opt/tg-bark-relay/venv'],umask=0o022)
+  run([python,'-m','venv','/opt/tg-bark-relay/venv'],umask=0o022)
   run(['/opt/tg-bark-relay/venv/bin/pip','install','--no-cache-dir','Telethon==1.45.0','aiohttp==3.14.5','tzdata'],600,umask=0o022)
   make_venv_readable('/opt/tg-bark-relay/venv')
-  url='https://'+('['+host+']' if ':' in host else host)
+  url='https://'+('['+host+']' if ':' in host else host)+('' if bark_port==443 else ':'+str(bark_port))
   env=Path('/etc/tg-bark-relay/relay.env')
   if not env.exists():
    atomic(env,'TG_API_ID=0\nTG_API_HASH=\nTG_SESSION=/var/lib/tg-bark-relay/telegram\nOUTBOX_PATH=/var/lib/tg-bark-relay/outbox.sqlite3\nBARK_URL='+url+'\nBARK_KEY=\nBARK_SOUND=tri_tone\nTG_USE_IPV6='+('1' if ':' in host else '0')+'\nTG_PRIVATE=1\nTG_CHANNELS=1\nTG_GROUP_ALL_MESSAGES=\'{}\'\nPYTHONDONTWRITEBYTECODE=1\nPYTHONUNBUFFERED=1\nMONITOR_NOTIFY=1\nTG_QUIET_MODE=drop\n')
@@ -134,8 +247,9 @@ def main():
    atomic('/usr/local/sbin/tg-bark-'+label,'#!/bin/sh\nexec /opt/tg-bark-relay/venv/bin/python -u -B /opt/tg-bark-console-agent/'+module+'\n',0o755)
   step('bark','下载 Bark 并校验官方版本文件。')
   binary=Path('/usr/local/bin/bark-server')
-  if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest()!=BARK_SHA:
-   download('https://github.com/Finb/bark-server/releases/download/v2.3.9/bark-server_linux_amd64',binary,BARK_SHA)
+  asset,digest=BARK_ASSETS[platform.machine()]
+  if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest()!=digest:
+   download(BARK_RELEASE+asset,binary,digest)
   binary.chmod(0o755)
   atomic(UNIT/'bark-server.service','''[Unit]
  Description=Bark notification server
@@ -151,7 +265,7 @@ def main():
  UMask=0077
  LoadCredential=fullchain.pem:/etc/bark/tls/fullchain.pem
  LoadCredential=key.pem:/etc/bark/tls/key.pem
- ExecStart=/usr/local/bin/bark-server --addr :443 --data /var/lib/bark-server --cert %d/fullchain.pem --key %d/key.pem
+ ExecStart=/usr/local/bin/bark-server --addr :__BARK_PORT__ --data /var/lib/bark-server --cert %d/fullchain.pem --key %d/key.pem
  Restart=on-failure
  RestartSec=5
  LimitCORE=0
@@ -169,7 +283,9 @@ def main():
  StandardError=null
  [Install]
  WantedBy=multi-user.target
- ''',0o644)
+ '''.replace('__BARK_PORT__',str(bark_port)),0o644)
+  firewalls=open_firewall([80,bark_port])
+  if firewalls:step('firewall','已在本机 '+' / '.join(firewalls)+' 放行 TCP 80 和 '+str(bark_port)+'。')
   step('certificate','为目标 IP 申请 HTTPS 证书，验证需要公网 80 端口可达。')
   home=Path('/var/lib/tg-bark-acme');home.mkdir(exist_ok=True);home.chmod(0o700);acme=home/'acme.sh'
   if not acme.exists() or hashlib.sha256(acme.read_bytes()).hexdigest()!=ACME_SHA:
@@ -211,8 +327,8 @@ def main():
     with urllib.request.urlopen(url+'/healthz',timeout=4) as resp:healthy=resp.status==200
    except Exception:time.sleep(1)
    if healthy:break
-  if not healthy:raise InstallError('health_failed','Bark 已安装，但 HTTPS 健康检查未通过。请检查目标 443 端口和安全组。')
-  mark('ready');emit('complete',phase='installed',bark_url=url,message='安装完成，请继续登录 Telegram 并绑定手机 Bark。')
+  if not healthy:raise InstallError('health_failed','Bark 已安装，但 HTTPS 健康检查未通过。请检查目标 TCP '+str(bark_port)+' 端口和安全组。')
+  mark('ready');emit('complete',phase='installed',bark_url=url,bark_port=bark_port,message='安装完成。Bark 使用 TCP '+str(bark_port)+' 端口，证书续期需要 TCP 80；请确认安全组已放行，然后继续登录 Telegram 并绑定手机 Bark。')
  finally:
   lock.close()
 

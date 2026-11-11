@@ -155,12 +155,13 @@ function restoreDeployment(jobs) {
  if(job.phase==='preflight')setStep(1);
  if(job.phase==='installing'){setStep(2);pollJob();}
  if(job.phase==='ready'){
-  fillSettings('remote',{...defaults,bark_url:barkAddress(job.host)});text('new-bark-url',barkAddress(job.host));setStep(3);
+  fillSettings('remote',{...defaults,bark_url:jobBark(job)});text('new-bark-url',jobBark(job));setStep(3);
   if(job.telegram&&['code_required','password_required','authorized'].includes(job.telegram.event))telegramEvent('remote',job.telegram);
  }
  if(job.phase==='configured')completeDeployment();
  route('deploy');globalMessage('已恢复上一项部署进度。未保存到浏览器的输入需要重新填写。','success');
 }
+function jobBark(job) {return job&&job.bark_url?job.bark_url:barkAddress(job&&job.host);}
 function barkAddress(host) {const plain=String(host||'').replace(/^\[|\]$/g,'');return 'https://'+(plain.includes(':')?'['+plain+']':plain);}
 function renderJob(job) {
  state.job=job;text('host-fingerprint',job.fingerprint||'—');
@@ -169,7 +170,7 @@ function renderJob(job) {
  const progress=$('#progress-list');progress.replaceChildren();(job.progress||[]).forEach(item=>{const li=document.createElement('li');li.textContent=item.message||item.step||'正在处理';progress.append(li);});
  if(job.progress?.length)text('install-current',job.progress[job.progress.length-1].message||'正在安装…');
  if(job.phase==='installing'){$('#progress-fill').className='running';$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');if(state.step<2)setStep(2);}
- if(job.phase==='ready'){$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3){fillSettings('remote',{...defaults,bark_url:barkAddress(job.host)});text('new-bark-url',barkAddress(job.host));setStep(3);}}
+ if(job.phase==='ready'){$('#retry-install-button').hidden=true;$('#retry-connect-button').hidden=true;message('install-message','');$('#progress-fill').className='complete';text('install-current','安装完成');if(state.step<3){fillSettings('remote',{...defaults,bark_url:jobBark(job)});text('new-bark-url',jobBark(job));setStep(3);}}
  if(job.phase==='error'||job.phase==='expired'){clearTimeout(state.poll);message('install-message',job.error?.message||'安装任务已结束，请检查连接后重试。');$('#retry-install-button').hidden=job.phase!=='error';$('#retry-connect-button').hidden=false;if(state.step<2)setStep(2);$('#progress-fill').className='failed';}
 }
 async function pollJob() {
@@ -178,7 +179,7 @@ async function pollJob() {
  catch(err){message('install-message',err.message);if(state.authenticated)state.poll=setTimeout(pollJob,6000);}
 }
 function completeDeployment() {
- setStep(5);text('done-host',state.job.host);const address=barkAddress(state.job.host);const a=$('#done-url');a.textContent=address;a.href=address;message('done-message','转发已启用。点击测试按钮确认手机能够接收。','success');state.remoteTicket=null;
+ setStep(5);text('done-host',state.job.host);const address=jobBark(state.job);const a=$('#done-url');a.textContent=address;a.href=address;message('done-message','转发已启用。点击测试按钮确认手机能够接收。','success');state.remoteTicket=null;
 }
 async function testNotification(scope,button) {
  await busy(button,async()=>{const id=scope==='local'?null:'done-message';try{const result=await api((scope==='local'?'/api/local':telegramBase('remote'))+'/test',{body:{}});const notice=result.skipped==='quiet_hours'?'当前处于安静时段，测试通知已跳过。':result.accepted?'测试通知已提交，请查看手机是否收到。':'测试请求已完成，请查看手机。';if(id)message(id,notice,'success');else toast(notice);}catch(err){if(id)message(id,err.message);else globalMessage(err.message);}});

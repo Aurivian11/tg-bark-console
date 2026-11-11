@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Install the private console on Debian 12; --check is strictly read-only."""
+"""Install the private console on apt- or dnf-based systemd distributions; --check is strictly read-only."""
 import argparse, fcntl, hashlib, ipaddress, json, os, platform, pwd, re, secrets, shutil, socket, subprocess, sys, tempfile, time
 import urllib.request
 from pathlib import Path
 sys.dont_write_bytecode=True
 SOURCE=Path(__file__).resolve().parent
+sys.path.insert(0,str(SOURCE))
+import install_remote as base
 DEST=Path('/opt/tg-bark-console')
 AGENT=Path('/opt/tg-bark-console-agent')
 CONFIG=Path('/etc/tg-bark-console')
@@ -14,7 +16,7 @@ INSTALL_STATE=Path('/var/lib/tg-bark-console-installer/state.json')
 RELAY=Path('/opt/tg-bark-relay')
 CERT=Path('/etc/bark/tls/fullchain.pem')
 KEY=Path('/etc/bark/tls/key.pem')
-BACKEND_PORT=9088
+LEGACY_BACKEND_PORT=9088  # what deploy/ templates carry; real installs get a random loopback port
 COPY_FILES=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','install_console.py','sync_local.py','requirements.txt','README.md','SECURITY.md','example.env','.gitignore')
 COPY_DIRS=('static','bundle','deploy')
 UNITS=('tg-bark-console-agent.service','tg-bark-console.service','tg-bark-console-cert-refresh.service','tg-bark-console-cert-refresh.timer')
@@ -104,14 +106,81 @@ def has_console_port(port):
     text=NGINX_CONFIG.read_text()
     return bool(re.search(r'listen\s+(?:\[::\]:)?'+str(port)+r'\s',text))
 
-def check(host,port):
+def existing_console_port():
+    try:text=(CONFIG/'console.env').read_text()
+    except OSError:return None
+    m=re.search(r'^CONSOLE_ORIGIN=https://(?:\[[0-9A-Fa-f:]+\]|[^:/\s]+):(\d{1,5})\s*$',text,re.M)
+    return int(m.group(1)) if m else None
+
+def existing_backend_port():
+    try:text=(SYSTEMD/'tg-bark-console.service').read_text()
+    except OSError:return None
+    m=re.search(r'--port (\d{1,5})\b',text)
+    return int(m.group(1)) if m else None
+
+def resolve_ports(requested,saved,used):
+    """Keep the ports of an existing installation; otherwise pick random free ones."""
+    port=requested or saved.get('console_port') or existing_console_port()
+    backend=saved.get('backend_port') or existing_backend_port()
+    taken=set(used)|{80}
+    if backend is None:backend=base.random_port(taken|({port} if port else set()))
+    if port is None:port=base.random_port(taken|{backend})
+    return port,backend
+
+def system_report():
+    system=base.platform_support(base.os_release(),platform.machine())
+    version=base.systemd_version(command(['systemctl','--version'],check=False).stdout)
+    return system,version
+
+def console_python(family):
+    try:return base.find_python(family)
+    except base.InstallError as exc:raise InstallError(exc.message) from None
+
+def selinux_enforcing():
+    if shutil.which('getenforce') is None:return False
+    return command(['getenforce'],check=False).stdout.strip()=='Enforcing'
+
+def allow_nginx_port(port,family):
+    """SELinux only lets nginx bind well-known web ports and blocks proxying unless told otherwise."""
+    if not selinux_enforcing():return
+    if shutil.which('semanage') is None and family=='dnf':command(['dnf','-y','install','policycoreutils-python-utils'],timeout=600,check=False)
+    if shutil.which('semanage'):
+        if command(['semanage','port','-a','-t','http_port_t','-p','tcp',str(port)],timeout=120,check=False).returncode:
+            command(['semanage','port','-m','-t','http_port_t','-p','tcp',str(port)],timeout=120,check=False)
+    command(['setsebool','-P','httpd_can_network_connect','on'],timeout=120,check=False)
+
+MINIMAL_NGINX='''# Written by tg-bark-console: the distribution default serves a site on port 80,
+# which certificate renewal needs. The original file is kept as nginx.conf.tg-bark-orig.
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log notice;
+pid /run/nginx.pid;
+include /usr/share/nginx/modules/*.conf;
+events { worker_connections 1024; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    sendfile on;
+    keepalive_timeout 65;
+    include /etc/nginx/conf.d/*.conf;
+}
+'''
+def free_port_80(family):
+    """Only for an nginx we just installed: stop its stock site from holding port 80."""
+    default=Path('/etc/nginx/sites-enabled/default')
+    if default.is_symlink() and default.resolve()==Path('/etc/nginx/sites-available/default'):default.unlink()
+    main=Path('/etc/nginx/nginx.conf')
+    if family=='dnf' and main.is_file() and re.search(r'^\s*listen\s+(\[::\]:)?80\b',main.read_text(),re.M):
+        backup=main.with_name('nginx.conf.tg-bark-orig')
+        if not backup.exists():atomic(backup,main.read_bytes(),0o644)
+        atomic(main,MINIMAL_NGINX,0o644)
+
+def check(host,port,backend):
     checks=[]
     def add(name,ok,message):checks.append({'name':name,'ok':bool(ok),'message':message})
     add('root',os.geteuid()==0,'需要以 root 运行，包括只读预检。')
-    try:release=dict(line.split('=',1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
-    except OSError:release={}
-    supported=release.get('ID','').strip('"')=='debian' and release.get('VERSION_ID','').strip('"')=='12' and platform.machine()=='x86_64'
-    add('system',supported,'自动安装支持 Debian 12 x86_64。')
+    system,systemd=system_report()
+    add('system',system['ok'] and systemd>=base.MIN_SYSTEMD,system['name']+'；自动安装支持 '+base.SUPPORTED_TEXT+'。')
     add('disk',shutil.disk_usage('/').free>=600*1024*1024,'至少需要 600 MB 可用磁盘。')
     needed=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','requirements.txt','static/index.html','static/app.js','static/style.css','bundle/relay.py','bundle/daemon.py','bundle/health.py','bundle/monitor.py','deploy/nginx.conf',*[('deploy/'+name) for name in UNITS],'deploy/tg-bark-console-cert-refresh')
     add('source',all((SOURCE/name).is_file() and not (SOURCE/name).is_symlink() for name in needed),'源码及部署模板必须完整且为普通文件。')
@@ -131,12 +200,12 @@ def check(host,port):
         add('certificate',cert_ok,'已有证书需匹配 host 且剩余有效期超过一小时。')
     else:add('bootstrap',True,'将安装或继续安装 Bark / relay；登录绑定前不会启动转发。')
     ports=listeners();console_pid=unit_pid('tg-bark-console.service');nginx_pid=unit_pid('nginx.service')
-    backend_free=BACKEND_PORT not in ports or (console_pid>0 and console_pid in ports[BACKEND_PORT])
-    add('backend_port',backend_free,'内部端口 9088 必须空闲，或属于本控制台。')
+    backend_free=backend not in ports or (console_pid>0 and console_pid in ports[backend])
+    add('backend_port',backend_free,'内部端口 '+str(backend)+' 必须空闲，或属于本控制台。')
     console_free=port not in ports or (has_console_port(port) and nginx_pid>0 and nginx_pid in ports[port])
-    add('https_port',console_free,'网页 HTTPS 端口必须空闲，或属于本控制台。')
-    if not present and not resume:add('bark_ports',80 not in ports and 443 not in ports,'全新安装需要 80/443 空闲，且公网可访问。')
-    return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'relay_present':present,'resume_bootstrap':resume,'checks':checks}
+    add('https_port',console_free,'网页 HTTPS 端口 '+str(port)+' 必须空闲，或属于本控制台。')
+    if not present and not resume:add('bark_ports',80 not in ports,'全新安装需要 80 端口空闲且公网可访问（申请证书）；Bark 端口随机生成。')
+    return {'ok':all(c['ok'] for c in checks),'host':host,'url':origin(host,port),'port':port,'backend_port':backend,'family':system['family'],'system':system['name'],'relay_present':present,'resume_bootstrap':resume,'checks':checks}
 def copy_sources():
     DEST.mkdir(parents=True,exist_ok=True);DEST.chmod(0o755)
     for name in COPY_FILES:
@@ -165,31 +234,42 @@ def create_admin():
     password=secrets.token_urlsafe(24);salt=os.urandom(16)
     value={'salt':salt.hex(),'hash':hashlib.scrypt(password.encode(),salt=salt,n=16384,r=8,p=1,dklen=32).hex(),'n':16384,'r':8,'p':1}
     atomic(path,json.dumps(value)+'\n');return password
-def nginx_text(port):
+def unit_text(name,backend):
+    text=(DEST/'deploy'/name).read_text()
+    if name=='tg-bark-console.service':
+        if text.count('--port '+str(LEGACY_BACKEND_PORT)+' ')!=1:raise InstallError('控制台服务模板格式不匹配。')
+        text=text.replace('--port '+str(LEGACY_BACKEND_PORT)+' ','--port '+str(backend)+' ')
+    return text
+def nginx_text(port,backend=LEGACY_BACKEND_PORT):
     text=(DEST/'deploy/nginx.conf').read_text()
-    if 'listen 9443 ssl http2;' not in text:raise InstallError('nginx 模板格式不匹配。')
+    upstream='proxy_pass http://127.0.0.1:'+str(LEGACY_BACKEND_PORT)+';'
+    if 'listen 9443 ssl http2;' not in text or upstream not in text:raise InstallError('nginx 模板格式不匹配。')
+    text=text.replace(upstream,'proxy_pass http://127.0.0.1:'+str(backend)+';')
     return text.replace('listen 9443 ssl http2;',f'listen {port} ssl http2;\n    listen [::]:{port} ssl http2;',1)
-def perform(host,port,report):
+def perform(host,port,backend,report,bark_port=None):
     os.umask(0o077)
-    saved=read_state();copy_sources()
+    saved=read_state();copy_sources();family=report['family']
     if not report['relay_present'] or report['resume_bootstrap']:
         ident=saved.get('bootstrap_install_id') or secrets.token_hex(16)
         saved.update(host=host,bootstrap_install_id=ident,bootstrap_done=False)
         INSTALL_STATE.parent.mkdir(parents=True,exist_ok=True);INSTALL_STATE.parent.chmod(0o700);atomic(INSTALL_STATE,json.dumps(saved)+'\n')
         print('正在安装 Bark 和通知服务基础环境……',flush=True)
-        p=subprocess.run([sys.executable,'-u','-B',str(DEST/'install_remote.py')],input=json.dumps({'host':host,'install_id':ident})+'\n',text=True,env={**os.environ,'PYTHONDONTWRITEBYTECODE':'1'})
+        p=subprocess.run([sys.executable,'-u','-B',str(DEST/'install_remote.py')],input=json.dumps({'host':host,'install_id':ident,**({'bark_port':bark_port} if bark_port else {})})+'\n',text=True,env={**os.environ,'PYTHONDONTWRITEBYTECODE':'1'})
         if p.returncode:raise InstallError('基础安装尚未完成，可使用相同命令重试；未自动启动 Telegram 转发。')
         saved['bootstrap_done']=True;atomic(INSTALL_STATE,json.dumps(saved)+'\n')
     print('正在安装独立网页环境……',flush=True)
     had_nginx=shutil.which('nginx') is not None
-    command(['apt-get','update'],timeout=300)
-    packages=['python3-venv','ca-certificates']+([] if had_nginx else ['nginx'])
-    command(['apt-get','install','-y',*packages],timeout=600)
-    default=Path('/etc/nginx/sites-enabled/default')
-    if not had_nginx and default.is_symlink() and default.resolve()==Path('/etc/nginx/sites-available/default'):default.unlink()
+    if family=='apt':
+        command(['apt-get','update'],timeout=300)
+        packages=['python3-venv','ca-certificates']+([] if had_nginx else ['nginx'])
+        command(['apt-get','install','-y',*packages],timeout=600)
+    else:
+        command(['dnf','-y','install','python3','python3-pip','ca-certificates',*([] if had_nginx else ['nginx'])],timeout=900)
+    if not had_nginx:free_port_80(family)
+    python=console_python(family)
     try:pwd.getpwnam('tg-console')
     except KeyError:command(['useradd','--system','--home-dir','/var/lib/tg-bark-console','--shell','/usr/sbin/nologin','tg-console'])
-    command([sys.executable,'-m','venv',str(DEST/'venv')],timeout=120,umask=0o022)
+    command([python,'-m','venv',str(DEST/'venv')],timeout=120,umask=0o022)
     command([str(DEST/'venv/bin/pip'),'install','--no-cache-dir','-r',str(DEST/'requirements.txt')],timeout=600,umask=0o022)
     make_venv_readable(DEST/'venv')
     AGENT.mkdir(parents=True,exist_ok=True);AGENT.chmod(0o755)
@@ -203,10 +283,13 @@ def perform(host,port,report):
     if password:print('初始管理密码（仅显示一次，请立即保存）：'+password,flush=True)
     else:print('已保留原管理密码。',flush=True)
     atomic(CONFIG/'console.env','CONSOLE_ORIGIN='+origin(host,port)+'\nCONSOLE_AGENT_SOCKET=/run/tg-bark-console-ipc/control.sock\n')
-    for name in UNITS:atomic(SYSTEMD/name,(DEST/'deploy'/name).read_bytes(),0o644)
+    for name in UNITS:atomic(SYSTEMD/name,unit_text(name,backend),0o644)
     atomic('/usr/local/sbin/tg-bark-console-cert-refresh',(DEST/'deploy/tg-bark-console-cert-refresh').read_bytes(),0o755)
     previous=NGINX_CONFIG.read_bytes() if NGINX_CONFIG.exists() else None
-    atomic(NGINX_CONFIG,nginx_text(port),0o644)
+    atomic(NGINX_CONFIG,nginx_text(port,backend),0o644)
+    allow_nginx_port(port,family)
+    firewalls=base.open_firewall([port])
+    if firewalls:print('已在本机 '+' / '.join(firewalls)+' 放行 TCP '+str(port)+'。',flush=True)
     try:command(['nginx','-t'])
     except InstallError:
         if previous is None:NGINX_CONFIG.unlink(missing_ok=True)
@@ -229,25 +312,32 @@ def perform(host,port,report):
         except Exception:time.sleep(1)
         if healthy:break
     if not healthy:raise InstallError('网页服务已安装，但公网 HTTPS 检查未通过。请检查所选端口、安全组、IPv6路由和证书；不会因此重启原 Telegram 转发。')
-    saved.update(host=host,console_port=port,installed_at=int(time.time()));atomic(INSTALL_STATE,json.dumps(saved)+'\n')
+    saved.update(host=host,console_port=port,backend_port=backend,installed_at=int(time.time()));atomic(INSTALL_STATE,json.dumps(saved)+'\n')
     print('安装完成：'+url,flush=True)
+    bark=re.search(r'^BARK_URL="?([^"\n]+)"?$',Path('/etc/tg-bark-relay/relay.env').read_text(),re.M) if Path('/etc/tg-bark-relay/relay.env').is_file() else None
+    if bark:print('Bark 服务器地址：'+bark.group(1),flush=True)
+    print('端口为随机生成或沿用原安装。请在云服务商安全组放行：网页 TCP '+str(port)+'、上面 Bark 地址中的端口，以及证书续期用的 TCP 80。',flush=True)
     print('现有 Telegram 会话和规则未覆盖。新服务器请在网页继续登录 Telegram 并绑定 Bark。',flush=True)
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host',required=True,type=validate_host,help='证书对应的公网 IP，IPv6 不加方括号')
-    parser.add_argument('--port',type=int,default=9443,help='网页 HTTPS 端口（默认 9443）')
+    parser.add_argument('--port',type=int,default=None,help='网页 HTTPS 端口；不指定时沿用已安装的端口，全新安装则随机生成')
+    parser.add_argument('--bark-port',type=int,default=None,help='Bark HTTPS 端口，仅全新安装时生效；不指定则随机生成')
     parser.add_argument('--check',action='store_true',help='仅预检，不安装、不写配置、不重启任何服务')
     args=parser.parse_args(argv)
-    if not 1024<=args.port<=65535 or args.port==BACKEND_PORT:parser.error('网页端口必须在 1024–65535，且不能使用内部 9088。')
+    if args.port is not None and not 1024<=args.port<=65535:parser.error('网页端口必须在 1024–65535。')
+    if args.bark_port is not None and (not 1<=args.bark_port<=65535 or args.bark_port==80):parser.error('Bark 端口必须在 1–65535，且不能是证书验证用的 80。')
     try:
-        report=check(args.host,args.port)
+        port,backend=resolve_ports(args.port,read_state(),set(listeners()))
+        if port==backend or args.bark_port in (port,backend):parser.error('网页端口、内部端口和 Bark 端口不能相同。')
+        report=check(args.host,port,backend)
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
         if not report['ok']:return 1
         if args.check:return 0
         with open('/run/lock/tg-bark-console-installer.lock','a') as lock:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:raise InstallError('另一个控制台安装任务正在运行。')
-            perform(args.host,args.port,report)
+            perform(args.host,port,backend,report,args.bark_port)
         return 0
     except InstallError as exc:
         print('安装未完成：'+str(exc),file=sys.stderr);return 1
