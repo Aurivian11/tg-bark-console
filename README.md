@@ -69,7 +69,7 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 | **铃声与免打扰** | 配置 Bark 铃声名称、私聊和频道提醒开关，以及按北京时间生效的免打扰时段；支持多个时段、跨午夜或关闭免打扰。 |
 | **当前服务管理** | 在网页查看服务、Telegram 连接和投递队列状态，保存配置、发送测试通知、启动、停止或重启转发服务。 |
 | **网页登录 Telegram** | 按步骤填写 API ID、API Hash 和手机号，完成验证码及可能的两步验证；取得新的独立会话后再应用，切换失败时尝试回滚。 |
-| **新服务器自动部署** | 填写公网 IP、SSH 端口及 root 密码，核对主机指纹与预检结果后，自动安装 Bark、转发程序、IP HTTPS 证书和续期任务，并显示安装进度。 |
+| **新服务器自动部署** | 填写公网 IP、SSH 端口及 root 密码，先读取并核对主机指纹（此时尚未发送密码），确认后再连接预检，随后自动安装 Bark、转发程序、IP HTTPS 证书和续期任务，并显示安装进度。 |
 | **运行与隐私保护** | 按消息标识去重，记录投递状态并重试可恢复的错误；受保护内容只发送占位提醒。网页使用 HTTPS、密码登录和请求校验，敏感配置不回显。 |
 
 ### 哪些消息会提醒
@@ -84,7 +84,7 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 | 未静音频道发布新帖子 | 开启频道提醒时推送 |
 | 普通群消息，没有 @ 或回复你 | 默认不提醒；将该群加入“全部消息提醒”列表后才提醒 |
 | 自己发出的消息、置顶等服务事件 | 不额外提醒；被置顶的原消息若符合规则，仍按原消息处理 |
-| 免打扰时段内的消息 | 不推送，结束后也不补推 |
+| 免打扰时段内的消息 | 默认跳过；可改为时段结束后补发（仅限 24 小时内的消息） |
 
 每个新加入“全部消息提醒”的群从启用时刻开始生效，不补发历史普通消息。群内机器人发言同样按群规则判断，适合日历、资讯等机器人通知场景。
 
@@ -95,7 +95,7 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 
 自动部署目前支持 **Debian 12 x86_64**。Telegram 验证码、可能的两步验证密码，以及手机 Bark 添加服务器后生成 Key，仍需按页面引导手动完成。新机的完整安装流程尚未完成实机端到端验收，具体测试范围见文末。
 
-跳转效果受聊天类型和 Telegram 客户端支持情况影响，旧式普通群可能只能打开聊天列表。自定义三全音需先在手机 Bark 中导入。故障和恢复推送固定关闭，健康状态仍保留在服务器上。
+跳转效果受聊天类型和 Telegram 客户端支持情况影响，旧式普通群可能只能打开聊天列表。自定义三全音需先在手机 Bark 中导入。故障与恢复提醒默认开启，可在设置中关闭。
 
 消息正文不写入投递队列；运行必需的 API Hash、Bark Key 和 Telegram 会话保存在目标服务器的私有配置中。SSH 密码、验证码和两步验证密码不写入项目或配置文件。
 
@@ -148,7 +148,7 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 
 ### 为另一台服务器安装
 
-1. 填公网 IP、SSH 端口、root 用户及密码，查看预检结果和 SSH 指纹。
+1. 填公网 IP、SSH 端口、root 用户及密码，点“获取服务器指纹”并与服务商控制台核对；确认一致后才会用密码连接，并显示预检结果。
 2. 确认安装，等待页面显示各阶段结果。已有 Bark／relay 或占用 80、443 时会停止。
 3. 填自己的 Telegram `api_id`、`api_hash` 和带国家区号的手机号，输入收到的验证码；设置了两步验证时继续输入密码。
 4. 在手机 Bark 的服务器列表添加新地址，复制该服务器生成的 Key，粘贴到网页。
@@ -160,11 +160,11 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 
 默认提醒用户和机器人发来的私聊、群内明确 @、回复自己消息，以及未静音频道的新帖子。指定群可以单独开启全部新消息提醒，包括群内机器人发言。自己发出的消息、置顶等服务消息不会额外通知；同一消息会做去重。
 
-默认免打扰时段为北京时间 `00:00–00:10` 和 `08:00–08:10`，时间区间包含开始、不包含结束。可配置跨午夜时段或关闭全部免打扰。被免打扰过滤的消息不会在结束后补推。
+默认免打扰时段为北京时间 `00:00–00:10` 和 `08:00–08:10`，时间区间包含开始、不包含结束。可配置跨午夜时段或关闭全部免打扰。免打扰期间的消息默认跳过；在设置中选择“结束后补发”时，会在时段结束后推送 24 小时内的消息。
 
 受 Telegram 内容保护限制的消息只发送占位提醒；无法确认隐私状态时也不会转发正文。自定义 `tri_tone` 三全音需要事先导入手机 Bark；网页不会向手机安装铃声。
 
-故障和恢复推送固定关闭。监控仍在服务器记录健康状态，不向手机发送告警。消息正文不存入 outbox，队列保存的是消息标识和投递元数据。
+健康检查每分钟运行一次。“故障与恢复提醒”开启时（默认），连续两次检查异常会通过 Bark 告警，恢复后再通知一次，同一故障 30 分钟内不重复提醒。消息正文不存入 outbox，队列保存的是消息标识和投递元数据。
 
 多台服务器同时运行同一账号的转发可能产生重复通知。新机验证成功后，迁移时请明确停止旧机的 relay；安装器不会擅自关闭另一台服务器。不要复制正在运行的 Telegram session 给另一台机器并同时使用。
 
@@ -185,7 +185,7 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 | `tg-bark-console-agent.service` | 固定操作权限助手 |
 | `tg-bark-console-cert-refresh.timer` | 证书变化检测与 nginx 刷新 |
 | `tg-bark-relay.service` | Telegram 消息转发 |
-| `tg-bark-monitor.timer` | 不发送告警的健康检查 |
+| `tg-bark-monitor.timer` | 每分钟健康检查，按设置推送故障与恢复提醒 |
 
 不要把以上运行时配置、session、数据库、安装日志或备份提交到 Git。参考 `SECURITY.md` 和 `example.env`；示例不包含可用凭据。
 
@@ -197,12 +197,23 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444
 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-console/venv/bin/python -B tests_backend.py
 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -B tests_control.py
 PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -B tests_login_flow.py
+PYTHONDONTWRITEBYTECODE=1 /opt/tg-bark-relay/venv/bin/python -B tests_relay.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B tests_installer.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B tests_console_installer.py
 python3 install_console.py --host YOUR_PUBLIC_IP --check
 ```
 
 测试文件可在开发源码中保留；生产核心不依赖它们。不要在生产机上用安装命令代替 `--check` 进行“测试”。
+
+## 更新已部署的程序
+
+转发程序（`bundle/*.py`）和配置助手（`control.py`、`login_bridge.py`）在源码中只保留一份。修改后在源码目录运行：
+
+```sh
+python3 sync_local.py --restart
+```
+
+脚本会先编译检查全部文件，再原子替换 `/opt/tg-bark-relay` 和 `/opt/tg-bark-console-agent` 中的副本并写入 `MANIFEST.json`，随后重启转发服务、等待新进程恢复健康，最后重启控制台。控制台总览会显示已部署程序的版本，副本与源码不一致时会给出提示。
 
 2026-11-04 已在 Debian 12 服务器的隔离目录核对 GitHub 源码，重新安装依赖，通过 **58 项自动测试**及 **11 项 Chromium 网页操作场景**。验证覆盖登录、配置保存与重载、全天免打扰、安装失败重试、手机布局，以及真实非 root 账号执行安装后的 Python 环境；详见 [服务器验证记录](docs/validation.md)。
 
