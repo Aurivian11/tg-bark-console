@@ -67,6 +67,7 @@ Telegram 新消息 → 规则筛选与投递队列 → Bark → Apple APNs → i
 | **指定群全部消息提醒** | 从缓存的聊天列表选择群，或填写群 ID，为指定群开启全部普通新消息提醒，包括群内机器人发言；其他群继续使用原有规则。 |
 | **通知内容与跳转** | 私聊显示联系人名称，群消息显示群名与发言人；正文显示消息文字、图片说明或媒体类型提示，并附 Telegram 跳转链接。 |
 | **铃声与免打扰** | 配置 Bark 铃声名称、私聊和频道提醒开关，以及按北京时间生效的免打扰时段；支持多个时段、跨午夜或关闭免打扰。 |
+| **多个 Telegram 账号** | 同一台服务器最多管理 8 个账号，每个账号独立运行、独立登录和配置；通知标题带上账号名称，例如【工作号】，Bark 中按账号分组。 |
 | **当前服务管理** | 在网页查看服务、Telegram 连接和投递队列状态，保存配置、发送测试通知、启动、停止或重启转发服务。 |
 | **网页登录 Telegram** | 按步骤填写 API ID、API Hash 和手机号，完成验证码及可能的两步验证；取得新的独立会话后再应用，切换失败时尝试回滚。 |
 | **新服务器自动部署** | 填写公网 IP、SSH 端口及 root 密码，先读取并核对主机指纹（此时尚未发送密码），确认后再连接预检，随后自动安装 Bark、转发程序、IP HTTPS 证书和续期任务，并显示安装进度。 |
@@ -171,6 +172,16 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --bark-port 8443
 
 “发送测试”只发送固定测试内容；返回成功表示推送服务接受请求，需要在手机上确认实际收到。免打扰时段内测试也会被跳过。
 
+### 多个账号
+
+页面顶部的“Telegram 账号”可切换要管理的账号，总览、配置、测试、启停和 Telegram 登录都只作用于当前选中的账号。
+
+1. 点“＋ 添加账号”，填写账号名称（会显示在通知标题里）。新账号默认沿用主账号的 Bark 地址、Key、铃声和安静时段，可再单独修改。
+2. 在配置页的 Telegram 登录中，用这个账号的手机号完成验证，点击应用后开始转发。API ID 和 API Hash 可以与主账号相同。
+3. 不再需要时点“删除此账号”：会停止它的转发和监控、注销服务器上的这个 Telegram 登录，并删除它的配置和队列，无法撤销。最初的主账号不能删除。
+
+每个账号是一个独立进程，一个账号断线或登录失效不影响其他账号；故障提醒的标题也会带上账号名称。
+
 ### 为另一台服务器安装
 
 1. 填公网 IP、SSH 端口、root 用户及密码，点“获取服务器指纹”并与服务商控制台核对；确认一致后才会用密码连接，并显示预检结果。
@@ -202,15 +213,18 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --bark-port 8443
 | `/etc/tg-bark-console` | 网页 Origin 和管理密码哈希 |
 | `/run/tg-bark-console-ipc/control.sock` | 非 root 网页与 root 助手的 Unix socket |
 | `/opt/tg-bark-relay` | Telegram 转发程序 |
-| `/etc/tg-bark-relay/relay.env` | 必需的 API 和 Bark 私有配置 |
-| `/var/lib/tg-bark-relay` | Telegram 登录会话及投递元数据 |
+| `/etc/tg-bark-relay/relay.env` | 主账号的 API 和 Bark 私有配置 |
+| `/var/lib/tg-bark-relay` | 主账号的 Telegram 登录会话及投递元数据 |
+| `/etc/tg-bark-relay/accounts/<id>.env` | 其他账号的私有配置 |
+| `/var/lib/tg-bark-relay-accounts/<id>` | 其他账号的登录会话及投递元数据 |
 | `/var/lib/tg-bark-console-agent` | 私有登录暂存与切换备份 |
 | `/etc/bark/tls` | Bark／网页 HTTPS 证书 |
 | `tg-bark-console.service` | 非 root 网页进程 |
 | `tg-bark-console-agent.service` | 固定操作权限助手 |
 | `tg-bark-console-cert-refresh.timer` | 证书变化检测与 nginx 刷新 |
-| `tg-bark-relay.service` | Telegram 消息转发 |
-| `tg-bark-monitor.timer` | 每分钟健康检查，按设置推送故障与恢复提醒 |
+| `tg-bark-relay.service` | 主账号的 Telegram 消息转发 |
+| `tg-bark-relay@<id>.service` | 其他账号的消息转发（每个账号一个实例） |
+| `tg-bark-monitor.timer`、`tg-bark-monitor@<id>.timer` | 每分钟健康检查，按设置推送故障与恢复提醒 |
 
 不要把以上运行时配置、session、数据库、安装日志或备份提交到 Git。参考 `SECURITY.md` 和 `example.env`；示例不包含可用凭据。
 
