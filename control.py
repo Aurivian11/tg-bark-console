@@ -112,8 +112,12 @@ def public_url(value):
         if not addresses or any(not x.is_global for x in addresses):raise ValueError()
     except (ValueError,OSError):fail('bark_url_invalid','Bark 地址必须是可解析的公网 HTTPS 地址，不能含推送 Key 或路径。')
     return urllib.parse.urlunsplit(('https',u.netloc,'','',''))
+def quiet_mode_of(env):
+    mode=env.get('TG_QUIET_MODE','drop')
+    return mode if mode in ('drop','defer') else 'drop'
+def monitor_enabled(env):return env.get('MONITOR_NOTIFY','1')=='1'
 def settings_view(env):
-    return {'api_id':int(env.get('TG_API_ID','0') or 0),'api_hash_configured':bool(env.get('TG_API_HASH')),'bark_url':env.get('BARK_URL',''),'bark_key_configured':bool(env.get('BARK_KEY')),'sound':env.get('BARK_SOUND','tri_tone'),'channels_enabled':env.get('TG_CHANNELS','1')!='0','private_enabled':env.get('TG_PRIVATE','1')!='0','quiet_windows':[[hhmm(a),hhmm(b)] for a,b in windows_of(env)],'all_message_group_ids':sorted(group_rules(env))}
+    return {'api_id':int(env.get('TG_API_ID','0') or 0),'api_hash_configured':bool(env.get('TG_API_HASH')),'bark_url':env.get('BARK_URL',''),'bark_key_configured':bool(env.get('BARK_KEY')),'sound':env.get('BARK_SOUND','tri_tone'),'channels_enabled':env.get('TG_CHANNELS','1')!='0','private_enabled':env.get('TG_PRIVATE','1')!='0','quiet_windows':[[hhmm(a),hhmm(b)] for a,b in windows_of(env)],'all_message_group_ids':sorted(group_rules(env)),'quiet_mode':quiet_mode_of(env),'monitor_enabled':monitor_enabled(env)}
 def session_configured():
     path=STATE/'telegram.session'
     if not path.is_file():return False
@@ -128,7 +132,7 @@ def status():
             keys=('updated','uptime','rpc_status','rpc_failures','worker_alive','queue_pending','dead_total','delivery_failed','last_delivery_success_at','queue_oldest_ready_age')
             health={k:raw.get(k) for k in keys};health['age_seconds']=max(0,round(time.time()-raw.get('updated',0),1))
     except (OSError,ValueError,TypeError):pass
-    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':False}
+    return {'ok':True,'service':service,'health':health,'settings':settings_view(env),'telegram_configured':session_configured(),'monitor_notifications_enabled':monitor_enabled(env)}
 def chats():
     path=STATE/'telegram.session'
     if not path.exists():return {'ok':True,'chats':[]}
@@ -138,7 +142,7 @@ def chats():
     except sqlite3.Error:fail('chats_unavailable','暂时无法读取聊天列表，请稍后重试。')
 def validate_settings(payload,env):
     if not isinstance(payload,dict):fail('settings_invalid','配置必须是对象。')
-    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids'}
+    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids','quiet_mode','monitor_enabled'}
     if set(payload)-allowed:fail('settings_invalid','配置含不支持的字段。')
     values=dict(env)
     if payload.get('api_id') not in (None,''):
@@ -156,7 +160,7 @@ def validate_settings(payload,env):
         sound=payload['sound']
         if not isinstance(sound,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',sound):fail('sound_invalid','铃声名称只允许字母、数字、横线和下划线。')
         values['BARK_SOUND']=sound
-    for field,name in [('channels_enabled','TG_CHANNELS'),('private_enabled','TG_PRIVATE')]:
+    for field,name in [('channels_enabled','TG_CHANNELS'),('private_enabled','TG_PRIVATE'),('monitor_enabled','MONITOR_NOTIFY')]:
         if field in payload:
             if type(payload[field]) is not bool:fail('settings_invalid','提醒开关必须是布尔值。')
             values[name]='1' if payload[field] else '0'
@@ -170,6 +174,9 @@ def validate_settings(payload,env):
             if a==b:fail('quiet_invalid','开始和结束时间不能相同。')
             result.append([a,b])
         values['TG_QUIET_WINDOWS']=json.dumps(result,separators=(',',':'))
+    if 'quiet_mode' in payload:
+        if payload['quiet_mode'] not in ('drop','defer'):fail('quiet_invalid','安静时段处理方式只能是跳过或补发。')
+        values['TG_QUIET_MODE']=payload['quiet_mode']
     if 'all_message_group_ids' in payload:
         ids=payload['all_message_group_ids']
         if not isinstance(ids,list) or len(ids)>200:fail('group_invalid','最多选择 200 个群。')
@@ -178,24 +185,30 @@ def validate_settings(payload,env):
             if type(value) is not int or not -9007199254740991<=value<0:fail('group_invalid','群 ID 必须是负整数。')
             result[str(value)]=old.get(value,now)
         values['TG_GROUP_ALL_MESSAGES']=json.dumps(result,separators=(',',':'))
-    values.update(MONITOR_NOTIFY='0',TG_SESSION=str(STATE/'telegram'),OUTBOX_PATH=str(STATE/'outbox.sqlite3'),PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1')
+    values.setdefault('MONITOR_NOTIFY','1')
+    values.update(TG_SESSION=str(STATE/'telegram'),OUTBOX_PATH=str(STATE/'outbox.sqlite3'),PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1')
     windows_of(values)
     return values
 def require_ready(env):
     if not env.get('BARK_URL') or not env.get('BARK_KEY'):fail('bark_missing','请先填写 Bark 服务器地址和 Key。')
     if not re.fullmatch(r'\d{1,10}',env.get('TG_API_ID','')) or int(env['TG_API_ID'])<=0 or not re.fullmatch(r'[0-9a-fA-F]{32}',env.get('TG_API_HASH','')):fail('telegram_missing','请先完成 Telegram 登录。')
-def wait_healthy(seconds=40):
-    end=time.monotonic()+seconds
+# Telegram start-up can take ~100s on a slow network (TimeoutStartSec=120).
+HEALTH_WAIT=150
+def wait_healthy(seconds=HEALTH_WAIT,previous_pid=0):
+    start=time.monotonic();end=start+seconds
     while time.monotonic()<end:
         s=service_info()
         try:h=json.loads(HEALTH.read_text())
         except (OSError,ValueError):h={}
-        if s['active']=='active' and h.get('pid')==s['pid'] and h.get('rpc_status')=='ok' and time.time()-h.get('updated',0)<45:return
-        if s['active']=='failed':break
+        if s['active']=='active' and s['pid']>0 and s['pid']!=previous_pid and h.get('pid')==s['pid'] and h.get('rpc_status')=='ok' and time.time()-h.get('updated',0)<45:return
+        if s['active']=='failed' and time.monotonic()-start>3:break
         time.sleep(.4)
     fail('health_failed','新配置未通过 Telegram 连接检查，已尝试恢复原配置。')
+def service_args(operation):
+    # start/restart of a Type=notify unit would block until READY; wait_healthy() does the waiting.
+    return ('--no-block',operation,UNIT) if operation in ('start','restart') else (operation,UNIT)
 def checked_service(operation):
-    if run_systemctl(operation,UNIT).returncode!=0:fail('service_failed','通知服务操作失败，请查看当前状态。')
+    if run_systemctl(*service_args(operation)).returncode!=0:fail('service_failed','通知服务操作失败，请查看当前状态。')
 def restore_env(raw):
     if raw is None:ENV.unlink(missing_ok=True)
     else:atomic_bytes(ENV,raw)
@@ -203,12 +216,13 @@ def save(payload):
     old=ENV.read_bytes() if ENV.exists() else None
     env=validate_settings(payload,read_env());was_active=service_info()['active']=='active'
     if was_active:require_ready(env)
+    previous=service_info()['pid'] if was_active else 0
     atomic_bytes(ENV,env_bytes(env))
     try:
-        if was_active:checked_service('restart');wait_healthy()
+        if was_active:checked_service('restart');wait_healthy(previous_pid=previous)
     except Exception:
         restore_env(old)
-        if was_active:run_systemctl('restart',UNIT)
+        if was_active:run_systemctl(*service_args('restart'))
         raise
     return {'ok':True,'status':status()}
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -231,8 +245,9 @@ def service(payload):
     if operation in ('start','restart'):
         require_ready(read_env())
         if not session_configured():fail('telegram_missing','请先完成 Telegram 登录。')
+    previous=service_info()['pid'] if operation=='restart' else 0
     checked_service(operation)
-    if operation!='stop':wait_healthy()
+    if operation!='stop':wait_healthy(previous_pid=previous)
     return {'ok':True,'status':status()}
 def valid_ticket(ticket):
     if not isinstance(ticket,str) or not re.fullmatch(r'[0-9a-f]{32}',ticket):fail('ticket_invalid','登录凭证无效，请重新登录。')
@@ -280,12 +295,47 @@ def activate(payload):
         if new_state and STATE.exists():shutil.rmtree(STATE)
         if state_moved:os.replace(backup/'state',STATE)
         restore_env(before_env)
-        if before['active']=='active':run_systemctl('start',UNIT)
+        if before['active']=='active':run_systemctl(*service_args('start'))
         raise
     run_systemctl('enable',UNIT,timeout=10)
     run_systemctl('enable','--now','tg-bark-monitor.timer',timeout=10)
     shutil.rmtree(directory)
+    retire_backup(backup,old_env)
     return {'ok':True,'status':status()}
+def session_auth_key(path):
+    try:
+        with sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=2) as db:
+            row=db.execute('SELECT auth_key FROM sessions WHERE length(auth_key)>0 LIMIT 1').fetchone()
+            return bytes(row[0]) if row else None
+    except sqlite3.Error:return None
+LOGOUT_SCRIPT='''import asyncio,json,sys
+from telethon import TelegramClient
+async def main():
+    d=json.loads(sys.stdin.readline())
+    c=TelegramClient(d['session'],int(d['api_id']),d['api_hash'],receive_updates=False)
+    await asyncio.wait_for(c.connect(),15)
+    try:
+        if await c.is_user_authorized():await asyncio.wait_for(c.log_out(),15)
+    finally:
+        if c.is_connected():await c.disconnect()
+asyncio.run(main())
+'''
+def logout_session(session_file,api_id,api_hash):
+    """Best effort: revoke a replaced Telegram authorization so its key is useless."""
+    data=json.dumps({'session':str(session_file)[:-len('.session')],'api_id':api_id,'api_hash':api_hash})
+    try:subprocess.run([sys.executable,'-I','-B','-c',LOGOUT_SCRIPT],input=data+'\n',capture_output=True,text=True,timeout=45,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C.UTF-8'})
+    except (OSError,subprocess.TimeoutExpired):pass
+def retire_backup(backup,old_env):
+    """After a successful activation the rollback copy is dead weight holding live secrets."""
+    try:
+        old=backup/'state'/'telegram.session'
+        current=STATE/'telegram.session'
+        key=session_auth_key(old) if old.is_file() and not old.is_symlink() else None
+        api_id=str(old_env.get('TG_API_ID',''));api_hash=old_env.get('TG_API_HASH','')
+        if key and key!=session_auth_key(current) and re.fullmatch(r'\d{1,10}',api_id) and re.fullmatch(r'[0-9a-fA-F]{32}',api_hash):
+            logout_session(old,int(api_id),api_hash)
+    finally:
+        shutil.rmtree(backup,ignore_errors=True)
 @contextlib.contextmanager
 def control_lock():
     private_dir(LOCK.parent)

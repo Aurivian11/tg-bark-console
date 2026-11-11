@@ -470,5 +470,33 @@ class RemoteProtocolTests(unittest.TestCase):
         self.assertNotIn('password', vars(ssh))
 
 
+class ReviewFixTests(unittest.TestCase):
+    def tearDown(self):
+        console.ATTEMPTS.clear()
+
+    def test_attempt_pruning_keeps_recent_sources(self):
+        console.ATTEMPTS.clear()
+        now = time.monotonic()
+        console.ATTEMPTS["stale"].append(now - 400)
+        for i in range(1100):
+            console.ATTEMPTS["ip%d" % i].append(now - 100 + i * 0.01)
+        console.ATTEMPTS["attacker"].extend([now] * 5)
+        console.prune_attempts(now)
+        self.assertNotIn("stale", console.ATTEMPTS)
+        self.assertLessEqual(len(console.ATTEMPTS), 1024)
+        self.assertEqual(len(console.ATTEMPTS["attacker"]), 5)
+
+    def test_login_input_rules_match_bridge(self):
+        self.assertEqual(console.validate_login_start({"phone": "+44 7700-900123"})["phone"], "+447700900123")
+        with self.assertRaises(console.APIError):
+            console.validate_login_start({"phone": "+123456"})
+        flow = SimpleNamespace(phase="password_required")
+        self.assertEqual(console.validate_login_submit(flow, {"password": "p" * 512})["password"], "p" * 512)
+
+    def test_new_settings_fields_are_writable(self):
+        data = console.writable_settings({"monitor_enabled": True, "quiet_mode": "defer"})
+        self.assertEqual(data, {"monitor_enabled": True, "quiet_mode": "defer"})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

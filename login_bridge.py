@@ -84,7 +84,7 @@ async def main():
             emit('password_required')
             for attempt in range(5):
                 request=await receive()
-                if set(request)!={'password'} or not isinstance(request['password'],str) or not 1<=len(request['password'])<=256:
+                if set(request)!={'password'} or not isinstance(request['password'],str) or not 1<=len(request['password'])<=512:
                     emit('error',code='invalid_password',message='请输入 Telegram 两步验证密码。',retryable=True);continue
                 try:
                     await asyncio.wait_for(client.sign_in(password=request['password']),30)

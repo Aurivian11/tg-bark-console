@@ -46,7 +46,7 @@ class InstallerTests(unittest.TestCase):
    events=[json.loads(l) for l in stdout.getvalue().splitlines()]
    self.assertEqual(events[-1]['event'],'complete')
    env=path('/etc/tg-bark-relay/relay.env').read_text()
-   self.assertIn('TG_API_ID=0',env);self.assertIn('MONITOR_NOTIFY=0',env)
+   self.assertIn('TG_API_ID=0',env);self.assertIn('MONITOR_NOTIFY=1',env);self.assertIn('TG_QUIET_MODE=drop',env)
    self.assertIn('TG_USE_IPV6='+('1' if ':' in host else '0'),env)
    self.assertIn('StandardOutput=null',path('/etc/systemd/system/bark-server.service').read_text())
    self.assertFalse(any('tg-bark-relay.service' in c and 'enable' in c for c in calls))

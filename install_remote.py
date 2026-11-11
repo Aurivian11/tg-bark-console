@@ -106,11 +106,12 @@ def main():
   url='https://'+('['+host+']' if ':' in host else host)
   env=Path('/etc/tg-bark-relay/relay.env')
   if not env.exists():
-   atomic(env,'TG_API_ID=0\nTG_API_HASH=\nTG_SESSION=/var/lib/tg-bark-relay/telegram\nOUTBOX_PATH=/var/lib/tg-bark-relay/outbox.sqlite3\nBARK_URL='+url+'\nBARK_KEY=\nBARK_SOUND=tri_tone\nTG_USE_IPV6='+('1' if ':' in host else '0')+'\nTG_PRIVATE=1\nTG_CHANNELS=1\nTG_GROUP_ALL_MESSAGES=\'{}\'\nPYTHONDONTWRITEBYTECODE=1\nPYTHONUNBUFFERED=1\nMONITOR_NOTIFY=0\n')
+   atomic(env,'TG_API_ID=0\nTG_API_HASH=\nTG_SESSION=/var/lib/tg-bark-relay/telegram\nOUTBOX_PATH=/var/lib/tg-bark-relay/outbox.sqlite3\nBARK_URL='+url+'\nBARK_KEY=\nBARK_SOUND=tri_tone\nTG_USE_IPV6='+('1' if ':' in host else '0')+'\nTG_PRIVATE=1\nTG_CHANNELS=1\nTG_GROUP_ALL_MESSAGES=\'{}\'\nPYTHONDONTWRITEBYTECODE=1\nPYTHONUNBUFFERED=1\nMONITOR_NOTIFY=1\nTG_QUIET_MODE=drop\n')
   u=pwd.getpwnam('tg-bark');os.chown('/var/lib/tg-bark-relay',u.pw_uid,u.pw_gid)
   for name in ('tg-bark-relay.service','tg-bark-monitor.service','tg-bark-monitor.timer'):
    shutil.copy2(bundle/name,UNIT/name);(UNIT/name).chmod(0o644)
-  atomic(UNIT/'tg-bark-monitor.service.d/notifications.conf','[Service]\nEnvironment=MONITOR_NOTIFY=0\n',0o644)
+  # Alerts follow MONITOR_NOTIFY in relay.env (toggled from the console); drop the old override.
+  Path(UNIT/'tg-bark-monitor.service.d/notifications.conf').unlink(missing_ok=True)
   for label,module in (('control','control.py'),('login','login_bridge.py')):
    atomic('/usr/local/sbin/tg-bark-'+label,'#!/bin/sh\nexec /opt/tg-bark-relay/venv/bin/python -u -B /opt/tg-bark-console-agent/'+module+'\n',0o755)
   step('bark','下载 Bark 并校验官方版本文件。')

@@ -46,7 +46,7 @@ class ControlTests(unittest.TestCase):
  def test_groups_preserve_cutoff_and_new_start(self):
   now=time.time();env=c.validate_settings({'all_message_group_ids':[-9,-10]},self.env);g=c.group_rules(env)
   self.assertEqual(g[-9],100);self.assertTrue(now-1<=g[-10]<=time.time())
-  self.assertEqual(env['MONITOR_NOTIFY'],'0')
+  self.assertEqual(env['MONITOR_NOTIFY'],'1')
  def test_quiet_defaults_and_cross_midnight(self):
   for hhmm,want in [('00:00',True),('00:09',True),('00:10',False),('08:09',True),('08:10',False)]:
    self.assertEqual(c.quiet_now({},datetime.fromisoformat('2026-10-31T'+hhmm+':00+08:00')),want)
@@ -179,4 +179,70 @@ class LoginTests(unittest.TestCase):
   try:
    self.assertTrue(clients[0].disconnected);self.assertEqual(list((root/'agent/pending').iterdir()),[])
   finally:temp.cleanup()
+class ReviewFixTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="console-review-tests-")
+        root = Path(self.temp.name)
+        self.patches = [patch.object(c, k, v) for k, v in {
+            "ENV": root / "etc/relay.env", "STATE": root / "state",
+            "HEALTH": root / "health.json", "AGENT_STATE": root / "agent"}.items()]
+        for p in self.patches:
+            p.start()
+        self.env = {"TG_API_ID": "123456", "TG_API_HASH": "0" * 32,
+                    "BARK_URL": "https://8.8.8.8", "BARK_KEY": "testkey123"}
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.temp.cleanup()
+
+    def test_monitor_toggle_and_quiet_mode(self):
+        view = c.settings_view(self.env)
+        self.assertTrue(view["monitor_enabled"])
+        self.assertEqual(view["quiet_mode"], "drop")
+        env = c.validate_settings({"monitor_enabled": False, "quiet_mode": "defer"}, self.env)
+        self.assertEqual((env["MONITOR_NOTIFY"], env["TG_QUIET_MODE"]), ("0", "defer"))
+        self.assertEqual(c.validate_settings({}, dict(self.env, MONITOR_NOTIFY="0"))["MONITOR_NOTIFY"], "0")
+        for bad in ({"monitor_enabled": "yes"}, {"quiet_mode": "later"}):
+            with self.assertRaises(c.ControlError):
+                c.validate_settings(bad, self.env)
+
+    def test_service_start_does_not_block(self):
+        self.assertEqual(c.service_args("restart"), ("--no-block", "restart", c.UNIT))
+        self.assertEqual(c.service_args("start"), ("--no-block", "start", c.UNIT))
+        self.assertEqual(c.service_args("stop"), ("stop", c.UNIT))
+
+    def test_wait_healthy_requires_new_process(self):
+        c.HEALTH.write_text(json.dumps({"pid": 50, "rpc_status": "ok", "updated": time.time()}))
+        info = {"active": "active", "pid": 50}
+        with patch.object(c, "service_info", return_value=info), patch.object(c.time, "sleep"):
+            c.wait_healthy(seconds=1)
+            with self.assertRaises(c.ControlError):
+                c.wait_healthy(seconds=0.2, previous_pid=50)
+
+    def make_session(self, path, key):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE sessions (auth_key BLOB)")
+            db.execute("INSERT INTO sessions VALUES (?)", (key,))
+
+    def test_retire_backup_logs_out_replaced_session(self):
+        backup = Path(self.temp.name) / "backup"
+        self.make_session(backup / "state/telegram.session", b"old-key")
+        self.make_session(c.STATE / "telegram.session", b"new-key")
+        with patch.object(c, "logout_session") as logout:
+            c.retire_backup(backup, self.env)
+        logout.assert_called_once_with(backup / "state/telegram.session", 123456, "0" * 32)
+        self.assertFalse(backup.exists())
+
+    def test_retire_backup_never_logs_out_live_session(self):
+        backup = Path(self.temp.name) / "backup"
+        self.make_session(backup / "state/telegram.session", b"same-key")
+        self.make_session(c.STATE / "telegram.session", b"same-key")
+        with patch.object(c, "logout_session") as logout:
+            c.retire_backup(backup, self.env)
+        logout.assert_not_called()
+        self.assertFalse(backup.exists())
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

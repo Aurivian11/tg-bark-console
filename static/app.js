@@ -3,7 +3,7 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 const state = { csrf: '', authenticated: false, view: 'overview', status: null, settingsLoaded: false, chats: [], job: null, step: 1, poll: null, localTicket: null, remoteTicket: null, tg: {local: null, remote: null} };
-const defaults = {bark_url:'',sound:'tri_tone',channels_enabled:true,private_enabled:true,quiet_windows:[['00:00','00:10'],['08:00','08:10']],all_message_group_ids:[]};
+const defaults = {bark_url:'',sound:'tri_tone',channels_enabled:true,private_enabled:true,quiet_windows:[['00:00','00:10'],['08:00','08:10']],all_message_group_ids:[],quiet_mode:'drop',monitor_enabled:true};
 const titles = {overview:'当前服务',deploy:'部署新服务器',settings:'通知设置'};
 let toastTimer;
 function text(id, value) { const element = document.getElementById(id); if (element) element.textContent = value == null ? '—' : String(value); }
@@ -67,7 +67,7 @@ function renderStatus(data, fill=false) {
  $('#pipeline-telegram').className='pipeline-dot '+(rpcOk?'good':active?'pending':'bad');
  const pending=Number(health.queue_pending||0);text('queue-health',pending===0?'没有等待中的消息':pending+' 条消息等待处理');$('#pipeline-queue').className='pipeline-dot '+(pending===0?'good':'pending');
  text('bark-health',settings.bark_key_configured?'已绑定接收设备':'尚未绑定接收设备');$('#pipeline-bark').className='pipeline-dot '+(settings.bark_key_configured?'good':'pending');
- const windows=Array.isArray(settings.quiet_windows)?settings.quiet_windows:[];text('quiet-summary',windows.length?windows.map(pair=>pair.join('–')).join(' / '):'未设置安静时段');
+ const windows=Array.isArray(settings.quiet_windows)?settings.quiet_windows:[];text('quiet-summary',windows.length?windows.map(pair=>pair.join('–')).join(' / ')+(settings.quiet_mode==='defer'?' · 结束后补发':' · 期间跳过'):'未设置安静时段');text('monitor-note',settings.monitor_enabled===false?'ⓘ 故障与恢复提醒已关闭，运行状态仅在这里查看。':'ⓘ 故障与恢复提醒已开启：转发服务异常时会推送到手机，恢复后再通知一次。');
  text('rule-private',settings.private_enabled===false?'已关闭':'已开启');text('rule-channels',settings.channels_enabled===false?'已关闭':'已开启');
  const groups=Array.isArray(settings.all_message_group_ids)?settings.all_message_group_ids:[];text('rule-groups',groups.length?groups.length+' 个指定群':'尚未添加');
  const toggle=$('#service-toggle');toggle.dataset.operation=active?'stop':'start';toggle.textContent=active?'暂停转发':'启用转发';
@@ -86,8 +86,10 @@ function settingsMarkup(scope) {
  '<div class="toggle-row"><div class="toggle-copy"><strong>未静音频道</strong><p>跟随 Telegram 频道的通知设置。</p></div><label class="switch"><input name="channels_enabled" type="checkbox" checked aria-label="开启未静音频道提醒"><span></span></label></div>'+
  '<h3 class="settings-section-title">指定群 · 全部新消息</h3><p class="settings-section-description">从已缓存聊天中选择，或填写群 ID；规则仅对群组生效，不补发历史消息。</p>'+
  '<div class="group-selector" id="'+scope+'-group-selector"></div><label class="field">群 ID（每行一个，也可用逗号分隔）<textarea name="all_message_group_ids" rows="2" placeholder="例如 -123456789" spellcheck="false"></textarea></label>'+
- '<h3 class="settings-section-title">安静时段</h3><p class="settings-section-description">使用北京时间；这些时段的消息会跳过，结束后不补发。结束时间可填 24:00，表示当天结束。</p><div class="quiet-controls" id="'+scope+'-quiet-rows"></div><button type="button" class="text-button quiet-add" data-quiet-add="'+scope+'">＋ 添加时段</button>'+
- '<div class="subtle-note">ⓘ 故障和恢复通知保持关闭，运行情况可在控制台查看。</div>';
+ '<h3 class="settings-section-title">安静时段</h3><p class="settings-section-description">使用北京时间；结束时间可填 24:00，表示当天结束。</p><div class="quiet-controls" id="'+scope+'-quiet-rows"></div><button type="button" class="text-button quiet-add" data-quiet-add="'+scope+'">＋ 添加时段</button>'+
+ '<label class="field" style="margin-top:16px">安静时段内收到的消息<select name="quiet_mode"><option value="drop">直接跳过，结束后不补发</option><option value="defer">暂存，安静时段结束后补发</option></select><small>补发只针对 24 小时内的消息。</small></label>'+
+ '<h3 class="settings-section-title">故障提醒</h3>'+
+ '<div class="toggle-row"><div class="toggle-copy"><strong>故障与恢复提醒</strong><p>转发服务连续两次检查异常时通过 Bark 提醒，恢复后再通知一次。</p></div><label class="switch"><input name="monitor_enabled" type="checkbox" checked aria-label="开启故障与恢复提醒"><span></span></label></div>';
 }
 function addQuiet(scope,pair=['00:00','00:10']) {
  const container=$('#'+scope+'-quiet-rows');if(container.children.length>=8){toast('最多添加 8 个安静时段');return;}
@@ -100,7 +102,7 @@ function addQuiet(scope,pair=['00:00','00:10']) {
 function fillSettings(scope,settings={}) {
  const f=$('#'+scope+'-settings'),s={...defaults,...settings};
  f.elements.bark_url.value=s.bark_url||'';f.elements.bark_key.value='';f.elements.bark_key.required=scope==='remote'&&!s.bark_key_configured;f.elements.bark_key.placeholder=s.bark_key_configured?'已配置，留空保留现有 Key':'粘贴手机 Bark 的推送链接或 Key';
- f.elements.sound.value=s.sound||'tri_tone';f.elements.channels_enabled.checked=s.channels_enabled!==false;f.elements.private_enabled.checked=s.private_enabled!==false;f.elements.all_message_group_ids.value=(s.all_message_group_ids||[]).join('\n');
+ f.elements.sound.value=s.sound||'tri_tone';f.elements.channels_enabled.checked=s.channels_enabled!==false;f.elements.private_enabled.checked=s.private_enabled!==false;f.elements.monitor_enabled.checked=s.monitor_enabled!==false;f.elements.quiet_mode.value=s.quiet_mode==='defer'?'defer':'drop';f.elements.all_message_group_ids.value=(s.all_message_group_ids||[]).join('\n');
  $('#'+scope+'-quiet-rows').replaceChildren();(s.quiet_windows||[]).forEach(pair=>addQuiet(scope,pair));
  if(scope==='local')renderChats(scope,state.chats);
 }
@@ -115,7 +117,7 @@ function readSettings(scope) {
  if(/^https:\/\//i.test(bark_key)){let parsed;try{parsed=new URL(bark_key);}catch(_){throw new Error('Bark 推送链接格式不正确。');}const parts=parsed.pathname.split('/').filter(Boolean);if(!parts.length||parsed.username||parsed.password||parsed.search||parsed.hash)throw new Error('请粘贴不含额外参数的 Bark 推送链接。');bark_url=parsed.origin;bark_key=decodeURIComponent(parts[0]);f.elements.bark_url.value=bark_url;}
  let url;try{url=new URL(bark_url);}catch(_){throw new Error('请填写完整的 HTTPS Bark 地址。');}if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash)throw new Error('Bark 地址必须是没有附加参数的 HTTPS 地址。');
  const quiet_windows=$$('.quiet-window',$('#'+scope+'-quiet-rows')).map(row=>{const inputs=$$('input',row);if(!inputs[0].value||!inputs[1].value)throw new Error('请填写安静时段的开始和结束时间。');if(inputs[0].value===inputs[1].value)throw new Error('安静时段的开始和结束时间不能相同。');return [inputs[0].value,inputs[1].value];});
- return {bark_url,bark_key,sound:f.elements.sound.value.trim(),channels_enabled:f.elements.channels_enabled.checked,private_enabled:f.elements.private_enabled.checked,quiet_windows,all_message_group_ids:readGroupIds(f.elements.all_message_group_ids.value)};
+ return {bark_url,bark_key,sound:f.elements.sound.value.trim(),channels_enabled:f.elements.channels_enabled.checked,private_enabled:f.elements.private_enabled.checked,monitor_enabled:f.elements.monitor_enabled.checked,quiet_mode:f.elements.quiet_mode.value,quiet_windows,all_message_group_ids:readGroupIds(f.elements.all_message_group_ids.value)};
 }
 function telegramMarkup(scope) {
  return '<form id="'+scope+'-tg-start" class="telegram-start-form"><div class="form-grid"><label class="field">App API ID<input name="api_id" type="number" min="1" required placeholder="数字 API ID" autocomplete="off"></label><label class="field">App API Hash<input name="api_hash" type="password" required placeholder="填写 API Hash" autocomplete="off" maxlength="128"></label><label class="field wide">Telegram 手机号<input name="phone" type="tel" required placeholder="+国家区号 手机号" autocomplete="off" maxlength="32"></label></div><p class="field-helper muted">API 信息可在 <a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">my.telegram.org</a> 获取。</p><div id="'+scope+'-tg-start-message" class="form-message" role="status"></div><button class="button primary" type="submit">发送登录验证码</button></form>'+

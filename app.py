@@ -115,7 +115,7 @@ def job_for(s,job_id,ready=False):
 
 def writable_settings(data):
     if not isinstance(data,dict):raise APIError('invalid_settings')
-    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids'}
+    allowed={'api_id','api_hash','bark_url','bark_key','sound','channels_enabled','private_enabled','quiet_windows','all_message_group_ids','quiet_mode','monitor_enabled'}
     derived={'api_hash_configured','bark_key_configured'}
     if set(data)-allowed-derived:raise APIError('invalid_settings')
     return {k:v for k,v in data.items() if k in allowed}
@@ -126,6 +126,11 @@ async def payload(request):
         if not isinstance(data,dict):raise ValueError()
         return data
     except (ValueError,TypeError):raise APIError('invalid_request') from None
+
+def prune_attempts(now,limit=1024,window=300):
+    # Forget only stale or oldest sources; never reset everyone's counters at once.
+    for key in [k for k,h in ATTEMPTS.items() if not h or now-h[-1]>window]:ATTEMPTS.pop(key,None)
+    while len(ATTEMPTS)>limit:ATTEMPTS.pop(min(ATTEMPTS,key=lambda k:ATTEMPTS[k][-1]),None)
 
 def verify_password(password):
     if not isinstance(password,str) or not 1<=len(password)<=256:return False
@@ -289,7 +294,7 @@ async def login(request:Request):
     peer=request.client.host if request.client else ''
     if peer in ('127.0.0.1','::1'):peer=request.headers.get('x-real-ip',peer)
     now=time.monotonic()
-    if len(ATTEMPTS)>1024:ATTEMPTS.clear()
+    if len(ATTEMPTS)>1024:prune_attempts(now)
     history=ATTEMPTS[peer]
     while history and now-history[0]>300:history.popleft()
     if len(history)>=5:raise APIError('rate_limited',429)
@@ -337,8 +342,8 @@ async def local_service(request:Request):
     async with LOCAL_LOCK:return helper_result(await invoke_local('service',{'operation':data['operation']}))
 
 def validate_login_start(data):
-    phone=str(data.get('phone','')).replace(' ','')
-    if not re.fullmatch(r'\+[1-9][0-9]{5,14}',phone):raise APIError('invalid_phone')
+    phone=str(data.get('phone','')).replace(' ','').replace('-','')
+    if not re.fullmatch(r'\+[1-9][0-9]{6,14}',phone):raise APIError('invalid_phone')
     value={'phone':phone}
     if data.get('api_id') not in (None,''):
         api_id=data['api_id']
