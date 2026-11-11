@@ -146,10 +146,15 @@ async def once():
             if state["incident"] and state["good"] >= 2 and now >= state["next_send"]:
                 kind = "recovery"
         # Quiet hours and delivery failures must never count as successful notice.
-        state["notifications_enabled"] = os.environ.get("MONITOR_NOTIFY", "0") == "1"
-        atomic_json(STATE, state)
+        state["notifications_enabled"] = os.environ.get("MONITOR_NOTIFY", "1") == "1"
         if not state["notifications_enabled"]:
+            # No alert can be pending while notifications are off; start clean when
+            # they are re-enabled instead of sending a stale "recovered" message.
+            state.update(incident=False, alerted=False, incident_started=None,
+                         last_alert=0.0, next_send=0.0)
+            atomic_json(STATE, state)
             return
+        atomic_json(STATE, state)
         if kind is None:
             return
         if kind == "recovery":

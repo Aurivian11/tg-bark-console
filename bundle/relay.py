@@ -42,7 +42,13 @@ def config():
             os.getenv("TG_GROUP_ALL_MESSAGES", "{}")).items()},
         "ignore_users": {int(x) for x in os.getenv(
             "TG_IGNORE_USER_IDS", "777000,42777").split(",") if x.strip()},
+        "quiet_mode": quiet_mode(os.getenv("TG_QUIET_MODE", "drop")),
     }
+
+
+def quiet_mode(value):
+    """drop: discard quiet-hour messages; defer: deliver them when quiet hours end."""
+    return value if value in ("drop", "defer") else "drop"
 
 
 def timestamp(value):
@@ -90,6 +96,22 @@ def seconds_until_quiet():
     starts = [now.replace(hour=start // 60, minute=start % 60, second=0, microsecond=0)
               + timedelta(days=day) for day in (0, 1) for start, _ in QUIET_WINDOWS]
     return min((start - now).total_seconds() for start in starts if start > now)
+
+
+def seconds_until_quiet_end(now=None):
+    """Seconds until the current quiet window ends; 0.0 when not in quiet hours."""
+    now = datetime.now(timezone.utc) if now is None else now
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if not quiet(now):
+        return 0.0
+    local = now.astimezone(SHANGHAI)
+    base = local.replace(second=0, microsecond=0)
+    for step in range(1, 1442):
+        candidate = base + timedelta(minutes=step)
+        if not quiet(candidate):
+            return max(1.0, (candidate - local).total_seconds())
+    return 3600.0  # Quiet all day: look again in an hour; rows still expire after 24h.
 
 
 def clipped(text, budget):
@@ -206,7 +228,7 @@ class Box:
                         (key, json.dumps(value)))
         self.db.commit()
 
-    def put(self, message, reason="", channel_id=None):
+    def put(self, message, reason="", channel_id=None, not_before=None):
         cid = message.chat_id
         bare, cls = utils.resolve_id(cid)
         kind = "channel" if cls is types.PeerChannel else (
@@ -217,11 +239,12 @@ class Box:
         if timestamp(message.date) < now - 86400:
             reason = "expired"
         state = "suppressed" if reason else "pending"
+        next_try = now if not_before is None else max(now, float(not_before))
         cursor = self.db.execute(
             "INSERT OR IGNORE INTO outbox"
             "(chat_id,msg_id,created,source_date,state,next_try,error,peer_kind,access_hash,channel_id)"
             " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (cid, message.id, now, timestamp(message.date), state, now, reason,
+            (cid, message.id, now, timestamp(message.date), state, next_try, reason,
              kind, access_hash, channel_id))
         inserted = cursor.rowcount == 1
         if not inserted and access_hash is not None:
@@ -293,7 +316,12 @@ class Box:
 
 
 class ChannelNotifications:
-    """Raw peer settings; None mute_until inherits the broadcasts scope."""
+    """Raw peer settings; None mute_until inherits the broadcasts scope.
+
+    UpdateNotifySettings keeps the cache current, so entries can live long enough
+    for accept() to drop muted channels before they ever touch the outbox.
+    """
+    TTL = 1800
     def __init__(self, relay):
         self.relay = relay
         self.cache = OrderedDict()
@@ -302,7 +330,7 @@ class ChannelNotifications:
         self.generation = 0
 
     def _remember(self, key, settings):
-        self.cache[key] = (time.monotonic() + 300, settings)
+        self.cache[key] = (time.monotonic() + self.TTL, settings)
         self.cache.move_to_end(key)
         self.failures.pop(key, None)
         while len(self.cache) > 4096:
@@ -377,17 +405,36 @@ class ChannelNotifications:
                     self.failures.popitem(last=False)
                 return UNKNOWN
 
-    async def enabled(self, chat):
-        value = await self._settings(utils.get_peer_id(chat), chat)
+    @staticmethod
+    def _mute_until(value):
         if value is UNKNOWN or not hasattr(value, "mute_until"):
-            return None
-        until = value.mute_until
-        if until is None:
-            value = await self._settings(0)
-            if value is UNKNOWN or not hasattr(value, "mute_until"):
-                return None
-            until = value.mute_until
+            return UNKNOWN
+        return value.mute_until
+
+    @staticmethod
+    def _verdict(until):
         return until is None or timestamp(until) <= time.time()
+
+    async def enabled(self, chat):
+        until = self._mute_until(await self._settings(utils.get_peer_id(chat), chat))
+        if until is UNKNOWN:
+            return None
+        if until is None:
+            until = self._mute_until(await self._settings(0))
+            if until is UNKNOWN:
+                return None
+        return self._verdict(until)
+
+    def cached_enabled(self, chat):
+        """Cache-only verdict (no RPC): True/False when known, None when unknown."""
+        until = self._mute_until(self._cached(utils.get_peer_id(chat)))
+        if until is UNKNOWN:
+            return None
+        if until is None:
+            until = self._mute_until(self._cached(0))
+            if until is UNKNOWN:
+                return None
+        return self._verdict(until)
 
 
 class Relay:
@@ -398,6 +445,7 @@ class Relay:
         self.rpc_until = 0.0
         self.messages = OrderedDict()
         self.owned_replies = OrderedDict()
+        self.user_privacy = OrderedDict()
         self.notifications = ChannelNotifications(self)
         self.started_at = None
         self.channels_enabled_at = None
@@ -526,11 +574,24 @@ class Relay:
         elif isinstance(chat, types.Channel) and chat.broadcast:
             if not self.c.get("channels", True):
                 return
+            # Cheap pre-filters: skip the durable outbox for messages build() would drop.
+            if not getattr(chat, "min", False) and getattr(chat, "left", False):
+                return
+            if self.channels_enabled_at and timestamp(message.date) < self.channels_enabled_at:
+                return
+            if self.notifications.cached_enabled(chat) is False:
+                return
         elif not (message.is_private or isinstance(message.peer_id, types.PeerChannel)):
             return
-        reason = "quiet" if quiet(message.date) or quiet() else ""
+        reason, not_before = "", None
+        if self.c.get("quiet_mode", "drop") == "defer":
+            delay = seconds_until_quiet_end()
+            if delay > 0:
+                not_before = time.time() + delay
+        elif quiet(message.date) or quiet():
+            reason = "quiet"
         channel_id = chat.id if isinstance(chat, types.Channel) and chat.broadcast else None
-        if self.box.put(message, reason, channel_id) and not reason:
+        if self.box.put(message, reason, channel_id, not_before) and not reason:
             key = (message.chat_id, message.id)
             self.messages[key] = message
             while len(self.messages) > 512:
@@ -592,10 +653,16 @@ class Relay:
                 self.owned_replies.popitem(last=False)
         return owned
 
+    PRIVACY_TTL = 300
+
     async def protected(self, message, chat):
         if getattr(message, "noforwards", False) or getattr(chat, "noforwards", False):
             return True
         if isinstance(chat, types.User):
+            cached = self.user_privacy.get(chat.id)
+            if cached and cached[0] > time.monotonic():
+                self.user_privacy.move_to_end(chat.id)
+                return cached[1]
             peer = await self.io(lambda: self.client.get_input_entity(chat))
             full = await self.rpc(functions.users.GetFullUserRequest(
                 id=utils.get_input_user(peer)))
@@ -603,7 +670,12 @@ class Relay:
             fields = ("noforwards_my_enabled", "noforwards_peer_enabled")
             if not all(hasattr(user, name) for name in fields):
                 return None
-            return any(bool(getattr(user, name)) for name in fields)
+            result = any(bool(getattr(user, name)) for name in fields)
+            self.user_privacy[chat.id] = (time.monotonic() + self.PRIVACY_TTL, result)
+            self.user_privacy.move_to_end(chat.id)
+            while len(self.user_privacy) > 4096:
+                self.user_privacy.popitem(last=False)
+            return result
         if not hasattr(message, "noforwards") or not hasattr(chat, "noforwards"):
             return None
         return False
@@ -620,8 +692,9 @@ class Relay:
     def deep_link(message, chat):
         username = Relay.active_username(chat)
         if isinstance(chat, types.User):
-            domain = username or "@id" + str(chat.id)
-            return "tg://resolve?domain=" + quote(domain, safe="@")
+            if username:
+                return "tg://resolve?domain=" + quote(username, safe="")
+            return "tg://user?id=" + str(chat.id)
         if isinstance(chat, types.Channel):
             if username:
                 url = "tg://resolve?domain=" + quote(username, safe="") + "&post=" + str(message.id)
@@ -648,8 +721,7 @@ class Relay:
     async def build(self, message):
         if message.out or getattr(message, "action", None):
             raise Suppress("outgoing_or_service")
-        if quiet(message.date) or quiet():
-            raise Suppress("quiet")
+        self.quiet_gate(message.date)
         ttl = getattr(message, "ttl_period", None)
         if ttl and timestamp(message.date) + ttl <= time.time():
             raise Suppress("expired")
@@ -707,6 +779,16 @@ class Relay:
         }
         return payload, channel
 
+    def quiet_gate(self, source_date=None):
+        """Drop mode suppresses quiet-hour messages; defer mode reschedules them."""
+        if self.c.get("quiet_mode", "drop") == "defer":
+            delay = seconds_until_quiet_end()
+            if delay > 0:
+                raise RetryLater(delay + 1, "quiet_deferred")
+            return
+        if (source_date is not None and quiet(source_date)) or quiet():
+            raise Suppress("quiet")
+
     @staticmethod
     async def wait_for_work(box, stop, delay):
         tasks = [asyncio.create_task(box.wake.wait()), asyncio.create_task(stop.wait())]
@@ -727,8 +809,7 @@ class Relay:
             try:
                 if self.box.expired(row):
                     raise Suppress("expired")
-                if quiet(row["source_date"]) or quiet():
-                    raise Suppress("quiet")
+                self.quiet_gate(row["source_date"])
                 message = await self.source_message(row)
                 payload, channel = await self.build(message)
                 if channel is not None:
@@ -739,8 +820,7 @@ class Relay:
                         raise Suppress("channel_muted")
                 if self.box.expired(row):
                     raise Suppress("expired")
-                if quiet():
-                    raise Suppress("quiet")
+                self.quiet_gate()
                 if stop.is_set():
                     self.box.retry(row, 0, "stopped")
                     break
@@ -752,7 +832,10 @@ class Relay:
                 if ok:
                     self.box.finish(row, "sent")
                 elif error == "quiet_hours":
-                    self.box.finish(row, "suppressed", "quiet")
+                    if self.c.get("quiet_mode", "drop") == "defer":
+                        self.box.retry(row, seconds_until_quiet_end() + 1, "quiet_deferred")
+                    else:
+                        self.box.finish(row, "suppressed", "quiet")
                 elif retryable:
                     self.box.retry(row, max(delay, self.backoff(row)), error)
                 else:
