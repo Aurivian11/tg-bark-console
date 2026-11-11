@@ -17,7 +17,7 @@ RELAY=Path('/opt/tg-bark-relay')
 CERT=Path('/etc/bark/tls/fullchain.pem')
 KEY=Path('/etc/bark/tls/key.pem')
 LEGACY_BACKEND_PORT=9088  # what deploy/ templates carry; real installs get a random loopback port
-COPY_FILES=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','install_console.py','sync_local.py','requirements.txt','README.md','SECURITY.md','example.env','.gitignore')
+COPY_FILES=('app.py','remote.py','broker.py','control.py','login_bridge.py','install_remote.py','install_console.py','sync_local.py','requirements.txt','README.md','SECURITY.md','CHANGELOG.md','VERSION','example.env','.gitignore')
 COPY_DIRS=('static','bundle','deploy')
 UNITS=('tg-bark-console-agent.service','tg-bark-console.service','tg-bark-console-cert-refresh.service','tg-bark-console-cert-refresh.timer')
 class InstallError(Exception):pass

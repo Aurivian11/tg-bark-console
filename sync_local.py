@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from install_remote import AGENT_FILES, RELAY_FILES, write_manifests  # noqa: E402
+from install_remote import AGENT_FILES, RELAY_FILES, release_version, write_manifests  # noqa: E402
 
 RELAY = Path("/opt/tg-bark-relay")
 AGENT = Path("/opt/tg-bark-console-agent")
@@ -92,7 +92,8 @@ def main(argv=None):
             changed.append(str(target))
         copy_atomic(source, target)
     version = write_manifests(git_revision())
-    print("version %s; updated: %s" % (version, ", ".join(changed) or "nothing"))
+    print("release %s (%s); fingerprint %s; updated: %s"
+          % (release_version() or "unknown", git_revision() or "no git", version, ", ".join(changed) or "nothing"))
     if args.restart:
         previous = main_pid()
         systemctl("--no-block", "restart", "tg-bark-relay.service")

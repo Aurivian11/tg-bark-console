@@ -255,17 +255,19 @@ class ReviewFixTests(unittest.TestCase):
         (src / "control.py").write_text("helper")
         (relay_dir / "relay.py").write_text("v2")
         (agent_dir / "control.py").write_text("helper")
-        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "files": {}}))
+        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "release": "1.1.0", "source": "7f4288f", "files": {}}))
         deployed = {"relay": (relay_dir, names["relay"], "bundle/"), "agent": (agent_dir, names["agent"], "")}
         with patch.object(c, "SOURCE_DIR", src), patch.object(c, "DEPLOYED", deployed):
-            self.assertEqual(c.code_status(), {"version": "abc123", "checked": 2, "drift": [], "consistent": True})
+            self.assertEqual(c.code_status(), {"release": "1.1.0", "source": "7f4288f", "version": "abc123", "checked": 2, "drift": [], "consistent": True})
             (relay_dir / "relay.py").write_text("v1")
             self.assertEqual(c.code_status()["drift"], ["relay/relay.py"])
         # Without a source checkout the manifest is the reference.
         digest = c.file_digest(relay_dir / "relay.py")
-        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "files": {"relay.py": digest}}))
+        (relay_dir / "MANIFEST.json").write_text(json.dumps({"version": "abc123", "release": "<script>", "source": "not-hex", "files": {"relay.py": digest}}))
         with patch.object(c, "SOURCE_DIR", root / "missing"), patch.object(c, "DEPLOYED", {"relay": deployed["relay"]}):
-            self.assertTrue(c.code_status()["consistent"])
+            status = c.code_status()
+            self.assertTrue(status["consistent"])
+            self.assertEqual((status["release"], status["source"]), (None, None))
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -30,13 +30,18 @@ def source_file(name):
   if candidate.is_file() and not candidate.is_symlink():return candidate
  return None
 def file_digest(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def release_version():
+ """The project version from the VERSION file shipped next to this script."""
+ try:text=(BASE/'VERSION').read_text().strip()
+ except OSError:return None
+ return text if re.fullmatch(r'\d+\.\d+\.\d+',text) else None
 def write_manifests(source=None):
  """Record what was deployed so the console can detect drifted or stale copies."""
  files={'relay':{n:file_digest(Path('/opt/tg-bark-relay')/n) for n in RELAY_FILES},
         'agent':{n:file_digest(Path('/opt/tg-bark-console-agent')/n) for n in AGENT_FILES}}
  version=hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()[:12]
  for label,directory in (('relay','/opt/tg-bark-relay'),('agent','/opt/tg-bark-console-agent')):
-  atomic(Path(directory)/'MANIFEST.json',json.dumps({'version':version,'source':source,'files':files[label]},sort_keys=True)+'\n',0o644)
+  atomic(Path(directory)/'MANIFEST.json',json.dumps({'version':version,'release':release_version(),'source':source,'files':files[label]},sort_keys=True)+'\n',0o644)
  return version
 
 def emit(event,**kwargs):print(json.dumps({'event':event,**kwargs},ensure_ascii=False),flush=True)
@@ -174,7 +179,7 @@ def make_venv_readable(path):
   item.chmod(0o755 if item.is_dir() or item.stat().st_mode&0o111 else 0o644)
 
 def download(url,path,digest):
- req=urllib.request.Request(url,headers={'User-Agent':'tg-bark-console/1.0'})
+ req=urllib.request.Request(url,headers={'User-Agent':'tg-bark-console/'+(release_version() or '0')})
  try:
   with urllib.request.urlopen(req,timeout=60) as r:data=r.read(64*1024*1024+1)
  except Exception:raise InstallError('download_failed','无法下载已固定版本的安装文件，请检查目标服务器联网。')

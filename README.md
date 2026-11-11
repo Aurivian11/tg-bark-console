@@ -214,6 +214,10 @@ python3 install_console.py --host YOUR_PUBLIC_IP --port 9444 --bark-port 8443
 
 不要把以上运行时配置、session、数据库、安装日志或备份提交到 Git。参考 `SECURITY.md` 和 `example.env`；示例不包含可用凭据。
 
+## 版本
+
+当前版本写在 `VERSION` 文件里，各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。控制台总览会显示正在运行的版本和对应提交；GitHub 上每个版本都有同名标签（例如 `v1.1.0`）。
+
 ## 检查与测试
 
 在服务器源码目录运行，测试使用临时目录、模拟 SSH／服务和合成消息，不发送 Telegram 消息，也不修改现有业务状态：

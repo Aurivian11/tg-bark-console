@@ -132,19 +132,21 @@ def file_digest(path):
     except OSError:return None
 def code_status():
     """Compare deployed copies with the console source (or the install manifest when there is none)."""
-    drift=[];version=None;checked=0
+    drift=[];version=None;checked=0;release=None;source=None
     for label,(directory,names,prefix) in DEPLOYED.items():
         try:manifest=json.loads((directory/'MANIFEST.json').read_text())
         except (OSError,ValueError):manifest={}
         if not isinstance(manifest,dict):manifest={}
         version=version or (manifest.get('version') if isinstance(manifest.get('version'),str) else None)
+        if release is None and isinstance(manifest.get('release'),str) and re.fullmatch(r'\d+\.\d+\.\d+',manifest['release']):release=manifest['release']
+        if source is None and isinstance(manifest.get('source'),str) and re.fullmatch(r'[0-9a-f]{7,40}',manifest['source']):source=manifest['source']
         expected=manifest.get('files') if isinstance(manifest.get('files'),dict) else {}
         for name in names:
             reference=file_digest(SOURCE_DIR/(prefix+name)) or expected.get(name)
             if not reference:continue
             checked+=1
             if file_digest(directory/name)!=reference:drift.append(label+'/'+name)
-    return {'version':version,'checked':checked,'drift':drift,'consistent':checked>0 and not drift}
+    return {'release':release,'source':source,'version':version,'checked':checked,'drift':drift,'consistent':checked>0 and not drift}
 def status():
     env=read_env();service=service_info();health={}
     try:

@@ -139,6 +139,34 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(calls[-1], ["firewall-cmd", "--reload"])
 
 
+class VersionTests(unittest.TestCase):
+    def test_version_file_and_manifest(self):
+        import install_remote as x
+        self.assertRegex(x.release_version(), r"^\d+\.\d+\.\d+$")
+        self.assertEqual(x.release_version(), Path(__file__).with_name("VERSION").read_text().strip())
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            relay, agent = root / "opt/tg-bark-relay", root / "opt/tg-bark-console-agent"
+            relay.mkdir(parents=True)
+            agent.mkdir(parents=True)
+            for name in x.RELAY_FILES:
+                (relay / name).write_text(name)
+            for name in x.AGENT_FILES:
+                (agent / name).write_text(name)
+            remap = lambda v: root / str(v).lstrip("/") if str(v).startswith("/opt/") else Path(v)
+            with patch.object(x, "Path", side_effect=remap):
+                x.write_manifests("7f4288f")
+            manifest = json.loads((relay / "MANIFEST.json").read_text())
+        self.assertEqual((manifest["release"], manifest["source"]), (x.release_version(), "7f4288f"))
+
+    def test_malformed_version_is_ignored(self):
+        import install_remote as x
+        with tempfile.TemporaryDirectory() as temp, patch.object(x, "BASE", Path(temp)):
+            self.assertIsNone(x.release_version())
+            (Path(temp) / "VERSION").write_text("latest\n")
+            self.assertIsNone(x.release_version())
+
+
 class PortChoiceTests(unittest.TestCase):
     def setUp(self):
         import install_remote
