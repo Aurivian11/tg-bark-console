@@ -61,3 +61,23 @@ Chromium 场景覆盖：正确／错误管理密码、Secure/HttpOnly/SameSite C
 新增 `tests_login_flow.py`，使用真实 Telethon `send_code_request/_call`、内存会话和模拟传输，禁止 socket 连接。8 项检查通过：复现旧参数切换失败；验证新参数迁移成功；确认实际助手到达 `code_required`；限流时不睡眠、不再次申请；重试耗尽保留 RPC 异常；运行异常与输入异常分别处理。现有后端 22 项、控制助手 20 项检查也通过。
 
 发布到正式网页后，用户已确认收到真实 Telegram 验证码并进入填写验证码界面。验证码／两步验证及“切换到新登录并应用配置”仍由用户本人在网页完成；这次测试不代表全部新机部署流程均已验收。
+
+## 2026-11-11 代码审查修复
+
+在 Debian 12 x86_64、Python 3.11 的独立工作副本中完成以下修改，并串行运行全部测试脚本：
+
+- 转发：已退出、已静音和启用前的频道消息在进入 outbox 之前就被过滤；频道通知设置缓存 30 分钟，由 `UpdateNotifySettings` 实时更新；私聊“禁止转发”查询按用户缓存 5 分钟；新增 `TG_QUIET_MODE=defer`，安静时段结束后补发；无用户名的私聊跳转改为 `tg://user?id=`；兼容 Telethon 1.45 没有 `NotifyAll` 的情况。
+- 控制台：故障与恢复提醒改为可在网页开关（默认开启），关闭期间清除过时的故障状态；重启转发服务不再阻塞等待，最长等待 150 秒并要求新进程健康；重新登录成功后注销被替换的旧 Telegram 会话并删除备份；登录失败记录按时间淘汰；手机号与两步验证密码校验与登录助手一致。
+- 部署向导：先在不认证的情况下读取主机指纹并请用户核对，确认后才以固定指纹的策略发送 root 密码，指纹不符时在认证前中止。
+- 代码结构：`control.py` 与 `login_bridge.py` 只在仓库根目录保留一份；安装时写入 `MANIFEST.json`，总览显示已部署程序版本及与源码的差异；新增 `sync_local.py` 用于同步与重启；`app.py`、`broker.py` 使用 black 格式化。
+
+| 测试脚本 | 结果 |
+| --- | --- |
+| tests_backend.py | 28 项通过 |
+| tests_control.py | 26 项通过 |
+| tests_relay.py（新增） | 27 项通过 |
+| tests_login_flow.py | 8 项通过 |
+| tests_installer.py | 5 项通过 |
+| tests_console_installer.py | 11 项通过 |
+
+合计 **105 项通过，0 失败**。
